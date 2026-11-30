@@ -59,6 +59,18 @@ enum SelfTest {
             }
             return
         }
+        // `Editroom --enhance-check <file>`: Voice Isolation's versions of a real recording, measured against it (level and
+        // tone), for tuning by numbers as well as by ear.
+        if let i = args.firstIndex(of: "--enhance-check"), args.count > i + 1 {
+            let file = URL(fileURLWithPath: args[i + 1])
+            // Optional Amount (default 100).
+            let speech = args.count > i + 2 ? Double(args[i + 2]) ?? 100 : 100
+            Task { @MainActor in
+                await enhanceCheck(file, amount: speech)
+                exit(0)
+            }
+            return
+        }
         guard let i = args.firstIndex(of: "--selftest"), args.count > i + 2 else { return }
         let mediaDir = URL(fileURLWithPath: args[i + 1])
         let outDir = URL(fileURLWithPath: args[i + 2])
@@ -66,6 +78,70 @@ enum SelfTest {
             await run(mediaDir: mediaDir, outDir: outDir)
             exit(0)
         }
+    }
+
+    @MainActor
+    static func enhanceCheck(_ file: URL, amount: Double = 100) async {
+        let media = MediaStore()
+        guard let asset = await media.importFile(file) else { return log("ENHANCE CHECK can't import \(file.path)") }
+        let started = Date()
+        await media.prepareEnhancedAudio(asset.id)?.value
+        let stems = AudioEnhancer.stems(for: URL(fileURLWithPath: asset.path))
+        log(String(format: "ENHANCE CHECK made in %.1fs for %.1fs", Date().timeIntervalSince(started), asset.duration))
+        /// Mono samples at 48 kHz from any file with sound.
+        func samples(_ url: URL) async -> [Float] {
+            let a = AVURLAsset(url: url)
+            guard let t = try? await a.loadTracks(withMediaType: .audio).first, let reader = try? AVAssetReader(asset: a) else { return [] }
+            let out = AVAssetReaderTrackOutput(track: t, outputSettings: [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48000,
+                AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true, AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsNonInterleaved: false])
+            reader.add(out)
+            reader.startReading()
+            var x: [Float] = []
+            while let s = out.copyNextSampleBuffer(), let b = CMSampleBufferGetDataBuffer(s) {
+                let n = CMBlockBufferGetDataLength(b)
+                var d = [Float](repeating: 0, count: n / 4)
+                d.withUnsafeMutableBytes { _ = CMBlockBufferCopyDataBytes(b, atOffset: 0, dataLength: n, destination: $0.baseAddress!) }
+                x += d
+            }
+            return x
+        }
+        func band(_ x: [Float], _ hz: Double) -> Double {
+            let w = 2 * Double.pi * hz / 48000, alpha = sin(w) / (2 * 1.41)
+            let a0 = 1 + alpha, b0 = alpha / a0, b2 = -alpha / a0, a1 = -2 * cos(w) / a0, a2 = (1 - alpha) / a0
+            var x1 = 0.0, x2 = 0.0, y1 = 0.0, y2 = 0.0, e = 0.0
+            for v in x { let v = Double(v), y = b0 * v + b2 * x2 - a1 * y1 - a2 * y2; x2 = x1; x1 = v; y2 = y1; y1 = y; e += y * y }
+            return 10 * log10(e + 1e-12)
+        }
+        let original = await samples(file)
+        let names = ["voice", "rest"], urls = [stems.voice, stems.rest]
+        var versions: [[Float]] = []
+        for u in urls { versions.append(await samples(u)) }
+        // Levels from the same sound track the enhancement uses (a phone video can have a second, spatial one).
+        func level(_ x: [Float]) -> Double { 10 * log10(x.reduce(0.0) { $0 + Double($1 * $1) } / Double(max(x.count, 1)) + 1e-12) }
+        let o = level(original)
+        log("ENHANCE CHECK level vs original: " + zip(names, versions).map { String(format: "%@ %+.1f dB", $0, level($1) - o) }.joined(separator: ", "))
+        for hz in [100.0, 150, 300, 800, 3000, 8000] {
+            let o = band(original, hz)
+            log(String(format: "ENHANCE CHECK %5.0f Hz vs original: ", hz) + zip(names, versions).map { String(format: "%@ %+.1f", $0, band($1, hz) - o) }.joined(separator: "  "))
+        }
+        // Through the timeline as it plays and exports: the clip with Voice Isolation on, against off.
+        var p = Project()
+        p.assets = [asset]
+        p.clips = [Clip(trackID: p.audioTracks[0].id, kind: .audio, assetID: asset.id, start: 0, duration: asset.duration)]
+        var settings = ExportSettings()
+        settings.format = .wav
+        let dir = FileManager.default.temporaryDirectory
+        let off = dir.appendingPathComponent("enhance-check-off.wav"), on = dir.appendingPathComponent("enhance-check-on.wav")
+        _ = await export(p, media, settings, to: off)
+        p.clips[0].voiceIsolation = VoiceIsolation(on: true, amount: amount)
+        _ = await export(p, media, settings, to: on)
+        let (a, b) = (await samples(off), await samples(on))
+        log(String(format: "ENHANCE CHECK timeline, on vs off: level %+.1f dB", level(b) - level(a)))
+        for hz in [150.0, 800, 3000, 8000] {
+            log(String(format: "ENHANCE CHECK timeline %5.0f Hz on vs off: %+.1f dB", hz, band(b, hz) - band(a, hz)))
+        }
+        log("ENHANCE CHECK files: \(off.path) \(on.path)")
     }
 
     @MainActor
@@ -345,6 +421,222 @@ enum SelfTest {
                 p.clips = [c]
                 ok = await export(p, media, s, to: outDir.appendingPathComponent(name)) && ok
             }
+        }
+        // A dissolve crossfades the sound attached to its clips: the incoming sound starts early under the dissolve on
+        // a second composition track, the outgoing one fades out, and both meet at equal power. A dip fades down and up.
+        do {
+            var p = Project()
+            p.assets = project.assets
+            p.fps = 30
+            let v = p.videoTracks[0].id, au = p.audioTracks[0].id
+            let la = UUID(), lb = UUID()
+            let va = Clip(trackID: v, kind: .video, assetID: video.id, start: 0, duration: 2, linkID: la)
+            let aa = Clip(trackID: au, kind: .audio, assetID: video.id, start: 0, duration: 2, linkID: la)
+            var vb = Clip(trackID: v, kind: .video, assetID: video.id, start: 2, duration: 2, sourceStart: 3, linkID: lb)
+            let ab = Clip(trackID: au, kind: .audio, assetID: video.id, start: 2, duration: 2, sourceStart: 3, linkID: lb)
+            var t = Transition(); t.duration = 1
+            vb.transitionIn = t
+            p.clips = [va, aa, vb, ab]
+            let xa = p.audioCrossfade(aa), xb = p.audioCrossfade(ab)
+            let shape = abs(xb.leadIn - 1) < 1e-6 && xa.tailOut == 0 && xb.fadeIn.map { abs($0.start - 1) < 1e-6 && abs($0.end - 2) < 1e-6 } == true
+                && xa.fadeOut.map { abs($0.start - 1) < 1e-6 && abs($0.end - 2) < 1e-6 } == true
+            let power = abs(xa.gain(at: 1.5) - 0.7071) < 0.01 && abs(xb.gain(at: 1.5) - 0.7071) < 0.01 && xb.gain(at: 2.5) == 1
+            let built = CompositionBuilder.build(project: p, media: media, renderSize: CGSize(width: 16, height: 16), includeVideo: false, includeAudio: true)
+            let rolls = built?.audioTracks[au]?.count ?? 0
+            var dip = p
+            dip.clips[2].transitionIn?.kind = .dipToBlack
+            let da = dip.audioCrossfade(dip.clips[1]), db = dip.audioCrossfade(dip.clips[3])
+            let dipped = da.tailOut == 0 && db.leadIn == 0 && da.fadeOut.map { abs($0.start - 1.5) < 1e-6 && $0.end == 2 && !$0.power } == true
+                && db.fadeIn.map { $0.start == 2 && abs($0.end - 2.5) < 1e-6 } == true
+            let dipRolls = CompositionBuilder.build(project: dip, media: media, renderSize: CGSize(width: 16, height: 16), includeVideo: false, includeAudio: true)?.audioTracks[au]?.count ?? 0
+            var loose = p
+            loose.clips[3].linkID = nil
+            let unlinked = loose.audioCrossfade(loose.clips[3]).isNone && loose.audioCrossfade(loose.clips[1]).isNone
+            let pass = shape && power && rolls == 2 && dipped && dipRolls == 1 && unlinked
+            log("AUDIO CROSSFADE \(pass ? "OK" : "FAIL") shape=\(shape) power=\(power) rolls=\(rolls) dip=\(dipped) dipRolls=\(dipRolls) unlinked=\(unlinked)")
+            ok = ok && pass
+            ok = await export(p, media, s, to: outDir.appendingPathComponent("crossfade.wav")) && ok
+        }
+        // Voice Isolation on speech with hiss and hum under it (f_speech.wav): its three sounds are made as long as the file
+        // and in time with it, and an enhanced export takes the noise out between words and keeps the speech's level.
+        if let speech = project.assets.first(where: { $0.path.hasSuffix("f_speech.wav") }) {
+            func windows(_ url: URL, _ seconds: Double = 0.05) -> [Double] {
+                guard let f = try? AVAudioFile(forReading: url),
+                      let b = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: AVAudioFrameCount(f.length)),
+                      (try? f.read(into: b)) != nil else { return [] }
+                let n = Int(b.frameLength), w = Int(f.processingFormat.sampleRate * seconds), x = b.floatChannelData![0]
+                return stride(from: 0, to: n - w, by: w).map { i in
+                    var e: Float = 0
+                    for k in i..<(i + w) { e += x[k] * x[k] }
+                    return 20 * log10(Double(sqrt(e / Float(w))) + 1e-9)
+                }
+            }
+            func quantile(_ v: [Double], _ q: Double) -> Double { let s = v.sorted(); return s.isEmpty ? 0 : s[Int(q * Double(s.count - 1))] }
+            /// How many 10 ms steps the voice is behind the original (their loudness envelopes lined up best).
+            func lag(_ a: [Double], _ b: [Double]) -> Int {
+                let a = a.map { max($0, -60) }, b = b.map { max($0, -60) }
+                return (-20...20).max { l, m in
+                    func score(_ k: Int) -> Double {
+                        var s = 0.0
+                        for i in max(0, -k)..<min(a.count, b.count - k) { s += (a[i] + 60) * (b[i + k] + 60) }
+                        return s
+                    }
+                    return score(l) < score(m)
+                } ?? 99
+            }
+            let started = Date()
+            await media.prepareEnhancedAudio(speech.id)?.value
+            let stems = AudioEnhancer.stems(for: URL(fileURLWithPath: speech.path))
+            let made = AudioEnhancer.ready(stems)
+            let source = URL(fileURLWithPath: speech.path)
+            let length = (try? AVAudioFile(forReading: source)).map { Double($0.length) / $0.processingFormat.sampleRate } ?? 0
+            let lengths = stems.all.compactMap { try? AVAudioFile(forReading: $0) }.map { Double($0.length) / $0.processingFormat.sampleRate }
+            let whole = lengths.count == stems.all.count && lengths.allSatisfy { abs($0 - length) < 0.002 }
+            // Both in time with the file: any slip between them would be heard as an echo.
+            let lags = [stems.voice, stems.rest].map { lag(windows(source, 0.01), windows($0, 0.01)) }
+            let behind = lags.map { abs($0) }.max() ?? 99
+            let inTime = behind == 0
+            log("VOICE ISOLATION lag voice/rest \(lags.map { "\($0 * 10)ms" }.joined(separator: "/"))")
+            // A long file stays in time all the way through (start, middle and end), not just where it was lined up.
+            var drift = "none"
+            if let long = project.assets.first(where: { $0.path.hasSuffix("g_speech_long.wav") }) {
+                await media.prepareEnhancedAudio(long.id)?.value
+                let ls = AudioEnhancer.stems(for: URL(fileURLWithPath: long.path))
+                let (o, v) = (windows(URL(fileURLWithPath: long.path), 0.01), windows(ls.voice, 0.01))
+                let parts = [0.05, 0.5, 0.9].map { f -> Int in
+                    let at = Int(Double(o.count) * f), n = 600
+                    guard at + n < min(o.count, v.count) else { return 99 }
+                    return lag(Array(o[at..<(at + n)]), Array(v[at..<(at + n)]))
+                }
+                drift = parts.map { "\($0 * 10)ms" }.joined(separator: "/")
+                if parts.contains(where: { $0 != 0 }) { log("VOICE ISOLATION DRIFT FAIL \(drift)") ; ok = false }
+            }
+            log("VOICE ISOLATION long file lag at start/middle/end: \(drift)")
+            // The same file three times on the timeline, from different places in it, each enhanced (and once with only the
+            // first enhanced): every clip plays its sound once, as loud as the same moment played alone.
+            if let long = project.assets.first(where: { $0.path.hasSuffix("g_speech_long.wav") }) {
+                for allEnhanced in [true, false] {
+                    var q = Project()
+                    q.assets = [long]
+                    let t = q.audioTracks[0].id
+                    var clips: [Clip] = []
+                    for (k, from) in [2.0, 20.0, 45.0].enumerated() {
+                        var c = Clip(trackID: t, kind: .audio, assetID: long.id, start: Double(k) * 6, duration: 5, sourceStart: from)
+                        if allEnhanced || k == 0 { c.voiceIsolation = VoiceIsolation(on: true, amount: 90) }
+                        clips.append(c)
+                    }
+                    q.clips = clips
+                    var levels: [String] = []
+                    var settings = ExportSettings()
+                    settings.format = .wav
+                    let together = outDir.appendingPathComponent("enhance_three_\(allEnhanced).wav")
+                    _ = await export(q, media, settings, to: together)
+                    let w = windows(together)
+                    for (k, c) in clips.enumerated() {
+                        var alone = q
+                        alone.clips = [c]
+                        alone.clips[0].start = 0
+                        let solo = outDir.appendingPathComponent("enhance_solo_\(allEnhanced)_\(k).wav")
+                        _ = await export(alone, media, settings, to: solo)
+                        let ws = windows(solo)
+                        let from = k * 120 + 2, n = 90
+                        guard from + n <= w.count, n <= ws.count else { levels.append("?"); continue }
+                        let a = quantile(Array(w[from..<(from + n)]), 0.9), b = quantile(Array(ws[0..<n]), 0.9)
+                        levels.append(String(format: "%+.1f", a - b))
+                    }
+                    let fine = levels.allSatisfy { Double($0).map { abs($0) < 1 } ?? false }
+                    log("VOICE ISOLATION THREE \(fine ? "OK" : "FAIL") all=\(allEnhanced) each clip vs alone (dB): \(levels.joined(separator: " "))")
+                    ok = ok && fine
+                }
+            }
+            var p = Project()
+            p.assets = [speech]
+            var plain = Clip(trackID: p.audioTracks[0].id, kind: .audio, assetID: speech.id, start: 0, duration: speech.duration)
+            plain.gainDB = 0
+            p.clips = [plain]
+            var settings = ExportSettings()
+            settings.format = .wav
+            let before = outDir.appendingPathComponent("enhance_off.wav"), after = outDir.appendingPathComponent("enhance_on.wav")
+            _ = await export(p, media, settings, to: before)
+            p.clips[0].voiceIsolation = VoiceIsolation(on: true, amount: 100)
+            _ = await export(p, media, settings, to: after)
+            let (w0, w1) = (windows(before), windows(after))
+            let quieter = quantile(w0, 0.1) - quantile(w1, 0.1), speechKept = quantile(w1, 0.9) - quantile(w0, 0.9)
+            let pass = made && whole && inTime && quieter > 15 && abs(speechKept) < 4
+            log(String(format: "VOICE ISOLATION %@ made=%@ whole=%@ inTime=%@ noise -%.1f dB, speech %+.1f dB, took %.1fs for %.1fs",
+                       pass ? "OK" : "FAIL", "\(made)", "\(whole)", "\(inTime)", quieter, speechKept, Date().timeIntervalSince(started), length))
+            ok = ok && pass
+        }
+        // Levels' midtones, as Photoshop's middle value: 2 lifts a mid grey (x^(1/2)), black and white stay; the middle
+        // line sits where the input that comes out mid-grey is, and dragging it there gives the value back; projects
+        // from before it read as 1.
+        do {
+            var lv = LevelsAdjust()
+            lv.midtones = 2
+            let n = ClipEffects.adjustDimension
+            let table = ClipEffects.adjustTable(hueSaturation: nil, levels: lv).map { d in d.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) } } ?? []
+            func at(_ i: Int) -> Double { table.isEmpty ? -1 : Double(table[((i * n + i) * n + i) * 4]) }
+            let x = Double(n / 2) / Double(n - 1)
+            let lifted = abs(at(n / 2) - pow(x, 0.5)) < 0.002 && at(0) < 0.001 && at(n - 1) > 0.999
+            var narrowed = LevelsAdjust(); narrowed.black = 20; narrowed.white = 220; narrowed.midtones = 0.6
+            let line = abs((narrowed.midtones(at: narrowed.midPoint) ?? 1) - 0.6) < 0.001
+            let old = (try? JSONDecoder().decode(LevelsAdjust.self, from: Data(#"{"on":true,"black":10,"white":240}"#.utf8))).map { $0.gamma == 1 } ?? false
+            let neutral = LevelsAdjust().isNeutral && !lv.isNeutral
+            // Shown on the 0...255 scale as where the line is: halfway is neutral, a quarter of the way brightens (about
+            // gamma 2), and it stops 2 short of black and white.
+            var shown = LevelsAdjust()
+            let middle = abs(shown.midPoint - 127.5) < 0.01 && shown.midtones(at: 128) == nil
+            shown.midtones = shown.midtones(at: 64)
+            let slider = middle && abs(shown.gamma - 1.994) < 0.01 && abs(shown.midPoint - 64) < 0.01
+            var wide = LevelsAdjust(); wide.black = 30; wide.white = 200
+            wide.midtones = wide.midtones(at: 0)
+            let low = abs(wide.midPoint - 32) < 0.01
+            wide.midtones = wide.midtones(at: 255)
+            let reach = low && abs(wide.midPoint - 198) < 0.01
+            let pass = lifted && line && old && neutral && slider && reach
+            log("LEVELS MIDTONES \(pass ? "OK" : "FAIL") lifted=\(lifted) (\(String(format: "%.3f", at(n / 2))) want \(String(format: "%.3f", pow(x, 0.5)))) line=\(line) old=\(old) neutral=\(neutral) slider=\(slider) reach=\(reach)")
+            ok = ok && pass
+        }
+        // Issue #23: a .cube as DJI writes it (a tab after LUT_3D_SIZE, comments and a blank line first, no TITLE), one
+        // with tabs between the numbers and a comment after a row, and one in Latin-1 all read; a broken one doesn't.
+        do {
+            var rows = ""
+            for b in 0..<2 { for g in 0..<2 { for r in 0..<2 { rows += "\(Double(r)) \(Double(g)) \(Double(b))\n" } } }
+            let dji = "# Created by DJI\n# D-Log M to Rec.709\n\nLUT_3D_SIZE\t2\n" + rows
+            let tabs = "TITLE \"Tabs\"\nDOMAIN_MIN 0 0 0\nLUT_3D_SIZE 2\n" + rows.replacingOccurrences(of: " ", with: "\t").replacingOccurrences(of: "\n", with: " # row\r\n")
+            let dir = outDir.appendingPathComponent("luts", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let latin = dir.appendingPathComponent("latin.cube")
+            try? ("# \u{00A9} 2019\nLUT_3D_SIZE 2\n" + rows).data(using: .isoLatin1)?.write(to: latin)
+            let readDJI = CubeLUT(text: dji)?.size == 2, readTabs = CubeLUT(text: tabs)?.size == 2
+            let readLatin = CubeLUT(url: latin)?.size == 2
+            let broken = CubeLUT(text: "LUT_3D_SIZE 2\n0 0 0\n") == nil
+            let identity = CubeLUT(text: dji).map { lut in let o = lut.sample((0.25, 0.5, 0.75)); return abs(o.0 - 0.25) + abs(o.1 - 0.5) + abs(o.2 - 0.75) < 1e-6 } ?? false
+            let pass = readDJI && readTabs && readLatin && broken && identity
+            log("CUBE FILES \(pass ? "OK" : "FAIL") dji=\(readDJI) tabs=\(readTabs) latin=\(readLatin) broken=\(broken) identity=\(identity)")
+            ok = ok && pass
+        }
+        // Issue #22: a dissolve put in without making room (as set_transition did), where the outgoing sound is to play
+        // on past the cut but its file's sound ends there. Its fade and the incoming one's must not overlap on one track.
+        do {
+            var p = Project()
+            var file = video
+            file.duration += 0.036
+            p.assets = [file]
+            p.fps = 29.97
+            let v = p.videoTracks[0].id, au = p.audioTracks[0].id
+            let la = UUID(), lb = UUID()
+            let start = video.duration - 2.9
+            var vb = Clip(trackID: v, kind: .video, assetID: file.id, start: 2.9, duration: 3, linkID: lb)
+            vb.transitionIn = Transition(kind: .dissolve, duration: 0.8)
+            p.clips = [Clip(trackID: v, kind: .video, assetID: file.id, start: 0, duration: 2.9, sourceStart: start, linkID: la),
+                       Clip(trackID: au, kind: .audio, assetID: file.id, start: 0, duration: 2.9, sourceStart: start, linkID: la),
+                       vb, Clip(trackID: au, kind: .audio, assetID: file.id, start: 2.9, duration: 3, linkID: lb)]
+            let built = CompositionBuilder.build(project: p, media: media, renderSize: CGSize(width: 16, height: 16), includeVideo: false, includeAudio: true)
+            let rolls = built?.audioTracks[au]?.count ?? 0
+            let pass = built != nil && rolls == 2
+            log("TRANSITION SHORT HANDLES \(pass ? "OK" : "FAIL") built=\(built != nil) rolls=\(rolls)")
+            ok = ok && pass
         }
         // Speed change on several clips: they stay butted together, and untouched clips are pushed, never overlapped.
         do {
@@ -1395,24 +1687,42 @@ enum SelfTest {
             let spans = AudioLevels.activity(on: project.audioTracks[0].id, project: project, media: media)
             log("DUCK spans=\(spans.map { String(format: "%.2f-%.2f", $0.start, $0.end) })")
         }
-        // Loudness: a WAV exported at -14 LUFS, measured again from the file.
+        // Loudness (issue #24): exports at -14 LUFS reach it, with true peaks kept under -1 dBTP by the limiter, even when
+        // a short loud burst sits over quiet sound (the burst alone would hold plain gain 20 dB short). Measured again
+        // from the files, which keep their length.
         do {
-            var settings = ExportSettings()
-            settings.format = .wav
-            settings.loudness = -14
-            let url = outDir.appendingPathComponent("loud_14.wav")
-            _ = await export(project, media, settings, to: url)
-            let check = AVURLAsset(url: url)
-            let comp = AVMutableComposition()
-            if let src = try? await check.loadTracks(withMediaType: .audio).first, let range = try? await src.load(.timeRange),
-               let t = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
-                try? t.insertTimeRange(range, of: src, at: .zero)
+            func check(_ name: String, _ p: Project, _ format: ExportSettings.Format, limited: Bool = false) async -> Bool {
+                var settings = ExportSettings()
+                settings.format = format
+                settings.loudness = -14
+                let url = outDir.appendingPathComponent(name)
+                _ = await export(p, media, settings, to: url)
+                let m = LoudnessMeter.measure(file: url)
+                let length = (try? await AVURLAsset(url: url).load(.duration).seconds) ?? 0
+                // Limited: the burst is held right at the ceiling, not just turned down with everything else.
+                let good = m.map { abs($0.lufs + 14) < 0.6 && $0.truePeakDB <= -0.95 && (!limited || $0.truePeakDB > -2.5) } ?? false
+                // A WAV is as long as the sound (a picture-only end isn't in it).
+                let sound = p.clips.filter { $0.kind == .audio || $0.kind == .video }.map(\.end).max() ?? p.duration
+                let whole = abs(length - (format == .wav ? sound : p.duration)) < (format == .wav ? 0.002 : 0.05)
+                log("LOUDNESS \(name) \(good && whole ? "OK" : "FAIL") lufs=\(m.map { String(format: "%.2f", $0.lufs) } ?? "-") truePeak=\(m.map { String(format: "%.2f", $0.truePeakDB) } ?? "-") length=\(String(format: "%.3f", length))/\(String(format: "%.3f", p.duration))")
+                return good && whole
             }
-            let measured = LoudnessMeter.measure(BuiltTimeline(composition: comp, videoComposition: AVMutableVideoComposition(),
-                                                               audioMix: nil, duration: 0, signature: 0, hasAudio: true))
-            let good = measured.map { abs($0.lufs + 14) < 0.6 || $0.peakDB > -1.3 } ?? false
-            log("LOUDNESS \(good ? "OK" : "FAIL") lufs=\(measured.map { String(format: "%.2f", $0.lufs) } ?? "-") peak=\(measured.map { String(format: "%.2f", $0.peakDB) } ?? "-")")
-            ok = ok && good
+            ok = await check("loud_14.wav", project, .wav) && ok
+            if let tone = project.assets.first(where: { $0.kind == .audio }) {
+                var p = Project()
+                p.assets = project.assets
+                var quiet = Clip(trackID: p.audioTracks[0].id, kind: .audio, assetID: tone.id, start: 0, duration: min(4, tone.duration))
+                quiet.gainDB = -24
+                let burst = Clip(trackID: p.audioTracks[1].id, kind: .audio, assetID: tone.id, start: 2, duration: 0.1)
+                p.clips = [quiet, burst]
+                if let m = CompositionBuilder.build(project: p, media: media, renderSize: CGSize(width: 16, height: 16), includeVideo: false, includeAudio: true),
+                   let plain = LoudnessMeter.measure(m) {
+                    log(String(format: "LOUDNESS burst before: %.2f LUFS, true peak %.2f (plain gain to -14 would peak at %+.2f)",
+                               plain.lufs, plain.truePeakDB, plain.truePeakDB - 14 - plain.lufs))
+                }
+                ok = await check("loud_burst.wav", p, .wav, limited: true) && ok
+                ok = await check("loud_burst.mp4", p, .mp4, limited: true) && ok
+            }
         }
         // Text and solids land in the first open spot: a free track at the playhead, else the next gap.
         do {
@@ -1553,6 +1863,112 @@ enum SelfTest {
             let effectsOK = keyOK && maskOK && featherOK && shadowOK && offOK && opens && colorOK
             log("EFFECTS \(effectsOK ? "OK" : "FAIL") key=\(keyOK) mask=\(maskOK) (\(maskDetail)) feather=\(featherOK) (\([pixel(feathered, 48, 50).a, pixel(feathered, 51, 50).a, pixel(feathered, 100, 50).a, pixel(atEdge, 51, 50).a].map { String(format: "%.2f", $0) }.joined(separator: " "))) shadow=\(shadowOK) (under a=\(String(format: "%.2f", under.a))) off=\(offOK) opens=\(opens) hueSatLevels=\(colorOK)")
             ok = ok && effectsOK
+        }
+        // Speed on several clips of a track at once, with Sticky Edges on (Reset in Playback): each grows back to its
+        // footage's length and the clips after it move along; none ends up over another.
+        do {
+            var p = Project()
+            let v = p.videoTracks[0].id
+            var clips: [Clip] = []
+            var t = 0.0
+            for _ in 0..<4 {
+                var c = Clip(trackID: v, kind: .video, assetID: UUID(), start: t, duration: 1)
+                c.speed = 4
+                clips.append(c)
+                t += 1
+            }
+            p.clips = clips
+            var q = p
+            q.retime(ids: Set(clips.map(\.id)), sticky: true) { $0.speed = 1 }
+            let track = q.clips.filter { $0.trackID == v }.sorted { $0.start < $1.start }
+            let noOverlap = zip(track, track.dropFirst()).allSatisfy { $0.end <= $1.start + 1e-6 }
+            let grew = track.allSatisfy { abs($0.duration - 4) < 0.01 }
+            log("SPEED MANY STICKY \(noOverlap && grew ? "OK" : "FAIL") noOverlap=\(noOverlap) grew=\(grew) \(track.map { String(format: "%.1f-%.1f", $0.start, $0.end) })")
+            ok = ok && noOverlap && grew
+            // Linked video and sound, different speeds, only some picked, sticky on or off.
+            var bad: [String] = []
+            for sticky in [true, false] {
+                for picks in [[2, 3], [1, 3], [0, 1, 2, 3, 4, 5], [3, 4, 5], [2]] {
+                    var r = Project()
+                    let rv = r.videoTracks[0].id, ra = r.audioTracks[0].id
+                    var all: [Clip] = []
+                    var at = 0.0
+                    for k in 0..<6 {
+                        let link = UUID(), asset = UUID(), speed = [1, 6, 4, 2, 6, 1.5][k], length = [0.8, 0.8, 1.2, 2.5, 0.9, 3][k]
+                        var cv = Clip(trackID: rv, kind: .video, assetID: asset, start: at, duration: length, linkID: link)
+                        var ca = Clip(trackID: ra, kind: .audio, assetID: asset, start: at, duration: length, linkID: link)
+                        cv.speed = speed; ca.speed = speed
+                        all += [cv, ca]
+                        at += length
+                    }
+                    r.clips = all
+                    let videos = all.filter { $0.kind == .video }
+                    let picked = r.linked(Set(picks.map { videos[$0].id }))
+                    r.retime(ids: picked, sticky: sticky) { $0.speed = 1; $0.ramp = nil }
+                    for tr in [rv, ra] {
+                        let lane = r.clips.filter { $0.trackID == tr }.sorted { $0.start < $1.start }
+                        if !zip(lane, lane.dropFirst()).allSatisfy({ $0.end <= $1.start + 1e-6 }) {
+                            bad.append("sticky=\(sticky) picks=\(picks) " + lane.map { String(format: "%.2f-%.2f", $0.start, $0.end) }.joined(separator: " "))
+                        }
+                    }
+                }
+            }
+            log("SPEED MIXED \(bad.isEmpty ? "OK" : "FAIL") \(bad.prefix(3).joined(separator: " | "))")
+            ok = ok && bad.isEmpty
+        }
+        // Transitions on several cuts at once: a dissolve into each of two picked clips that follow another, one undo step.
+        do {
+            var p = Project()
+            let v = p.videoTracks[0].id
+            let a = Clip(trackID: v, kind: .solid, start: 0, duration: 2), b = Clip(trackID: v, kind: .solid, start: 2, duration: 2)
+            let c = Clip(trackID: v, kind: .solid, start: 4, duration: 2)
+            p.clips = [a, b, c]
+            let m = EditorModel()
+            m.load(p, url: nil)
+            m.setTransitions(into: [b.id, c.id]) { $0 = Transition() }
+            let both = m.project.clip(b.id)?.transitionIn != nil && m.project.clip(c.id)?.transitionIn != nil && m.project.clip(a.id)?.transitionIn == nil
+            m.undo()
+            let undone = m.project.clip(b.id)?.transitionIn == nil && m.project.clip(c.id)?.transitionIn == nil
+            log("TRANSITIONS MANY \(both && undone ? "OK" : "FAIL") both=\(both) undo=\(undone)")
+            ok = ok && both && undone
+        }
+        // A dissolve between clips with no spare footage trims the start of the one coming in (and its sound) and
+        // closes the gap after it; a speed change never takes a clip past the end of its file.
+        do {
+            var p = Project()
+            let v = p.videoTracks[0].id, au = p.audioTracks[0].id
+            let file = MediaAsset(path: "/tmp/Room.mov", name: "Room.mov", kind: .video, duration: 4, width: 1920, height: 1080, fps: 30, hasAudio: true)
+            p.assets = [file]
+            var all: [Clip] = []
+            for k in 0..<3 {
+                let link = UUID()
+                all.append(Clip(trackID: v, kind: .video, assetID: file.id, start: Double(k) * 4, duration: 4, linkID: link))
+                all.append(Clip(trackID: au, kind: .audio, assetID: file.id, start: Double(k) * 4, duration: 4, linkID: link))
+            }
+            p.clips = all
+            let m = EditorModel()
+            m.load(p, url: nil)
+            let b = all[2], c = all[4]
+            m.setTransitions(into: [b.id, c.id]) { $0 = Transition() }
+            let want = Transition().duration
+            let q = m.project
+            let bv = q.clip(b.id)!, bs = q.clip(all[3].id)!, cv = q.clip(c.id)!
+            let trimmed = abs(bv.sourceStart - want) < 0.02 && abs(bs.sourceStart - want) < 0.02 && abs(bv.duration - (4 - want)) < 0.02
+            let closed = abs(bv.start - 4) < 1e-6 && abs(cv.start - bv.end) < 0.02 && abs(q.clip(all[5].id)!.start - cv.start) < 1e-6
+            let full = [b, c].allSatisfy { id in q.transitionSpan(from: q.previous(touching: q.clip(id.id)!)!, into: q.clip(id.id)!).map { $0.end - $0.start >= want - 0.02 } ?? false }
+            m.undo()
+            let undone = m.project.clips == all
+            var r = p
+            for i in r.clips.indices where r.clips[i].linkID == all[0].linkID { r.clips[i].sourceStart = 1 }
+            r.retime(ids: [all[0].id, all[1].id], sticky: false) { $0.speed = 1 }
+            let fits = r.clips.filter { $0.linkID == all[0].linkID }.allSatisfy { $0.sourceStart + $0.sourceLength <= 4 + 1e-3 && abs($0.duration - 3) < 0.02 }
+            var s2 = p
+            for i in s2.clips.indices where s2.clips[i].linkID == all[0].linkID { s2.clips[i].speed = 1 }
+            s2.retime(ids: [all[0].id, all[1].id], sticky: true) { $0.speed = 0.5 }
+            let slowed = s2.clip(all[0].id).map { abs($0.duration - 8) < 0.02 } ?? false
+            let pass = trimmed && closed && full && undone && fits && slowed
+            log("TRANSITION ROOM \(pass ? "OK" : "FAIL") trimmed=\(trimmed) closed=\(closed) full=\(full) undo=\(undone) fits=\(fits) slowed=\(slowed)")
+            ok = ok && pass
         }
         // Copy and paste properties: a video's transform, Color, Levels, Mask and fade, and its sound's volume, onto two
         // other videos with their sound (one undo step, speed left as it was); Reset All keeps the effects at their

@@ -107,6 +107,41 @@ enum FadeCurve: String, Codable, CaseIterable {
     }
 }
 
+/// A clip's sound under its picture's transitions: played on before its start or after its end, and faded over them.
+struct AudioCrossfade: Hashable {
+    var leadIn = 0.0
+    var tailOut = 0.0
+    /// Timeline stretches; `power` is an equal-power curve (two sounds crossing), otherwise a plain fade.
+    var fadeIn: (start: Double, end: Double, power: Bool)?
+    var fadeOut: (start: Double, end: Double, power: Bool)?
+    var isNone: Bool { fadeIn == nil && fadeOut == nil }
+
+    /// 0...1 at a time on the timeline.
+    func gain(at t: Double) -> Double {
+        var g = 1.0
+        if let f = fadeIn, f.end - f.start > 1e-6 {
+            let k = min(max((t - f.start) / (f.end - f.start), 0), 1)
+            g = min(g, f.power ? sin(k * .pi / 2) : k)
+        }
+        if let f = fadeOut, f.end - f.start > 1e-6 {
+            let k = min(max((f.end - t) / (f.end - f.start), 0), 1)
+            g = min(g, f.power ? sin(k * .pi / 2) : k)
+        }
+        return g
+    }
+
+    static func == (l: Self, r: Self) -> Bool {
+        l.leadIn == r.leadIn && l.tailOut == r.tailOut && l.fadeIn?.start == r.fadeIn?.start && l.fadeIn?.end == r.fadeIn?.end
+            && l.fadeOut?.start == r.fadeOut?.start && l.fadeOut?.end == r.fadeOut?.end
+            && l.fadeIn?.power == r.fadeIn?.power && l.fadeOut?.power == r.fadeOut?.power
+    }
+    func hash(into h: inout Hasher) {
+        h.combine(leadIn); h.combine(tailOut)
+        h.combine(fadeIn?.start); h.combine(fadeIn?.end); h.combine(fadeIn?.power)
+        h.combine(fadeOut?.start); h.combine(fadeOut?.end); h.combine(fadeOut?.power)
+    }
+}
+
 struct Clip: Identifiable, Codable, Hashable {
     var id = UUID()
     var trackID: UUID
@@ -147,6 +182,8 @@ struct Clip: Identifiable, Codable, Hashable {
     var dropShadow: TextShadow?
     var hueSaturation: HueSaturation?
     var levels: LevelsAdjust?
+    /// Voice Isolation, on a sound clip.
+    var voiceIsolation: VoiceIsolation?
 
     var isFreeze: Bool { freeze == true }
     var playsBackwards: Bool { reversed == true }
@@ -306,7 +343,41 @@ struct LevelsAdjust: Codable, Hashable {
     var on = true
     var black = 0.0
     var white = 255.0
-    var isNeutral: Bool { black <= 0 && white >= 255 }
+    /// Photoshop's middle (gamma) point: above 1 lifts the midtones, below darkens them; black and white stay put.
+    /// Optional so projects from before it read as 1.
+    var midtones: Double?
+    var gamma: Double { min(max(midtones ?? 1, Self.midtoneRange.lowerBound), Self.midtoneRange.upperBound) }
+    /// Photoshop's gamma range, as far as it's ever taken.
+    static let midtoneRange = 0.01...9.99
+    var isNeutral: Bool { black <= 0 && white >= 255 && abs(gamma - 1) < 0.005 }
+
+    /// Where the middle line sits on the 0...255 scale, the Midtones value shown: the input that comes out mid-grey, as
+    /// Photoshop draws it. Halfway between black and white leaves the midtones as they are; nearer black brightens.
+    var midPoint: Double { black + (white - black) * pow(0.5, gamma) }
+    /// How near black or white the middle line may go.
+    var midRange: ClosedRange<Double> {
+        let gap = min(2, (white - black) / 4)
+        return (black + gap)...(white - gap)
+    }
+    /// The midtones (gamma) that put the middle line at `x` (0...255), kept a little inside black and white; nil when
+    /// that's the middle, which leaves them as they are.
+    func midtones(at x: Double) -> Double? {
+        let r = midRange
+        let x = min(max(x, r.lowerBound), r.upperBound)
+        if abs(x - (black + white) / 2) <= 0.5 { return nil }
+        let u = (x - black) / max(white - black, 1e-6)
+        return min(max(log(u) / log(0.5), Self.midtoneRange.lowerBound), Self.midtoneRange.upperBound)
+    }
+}
+
+/// Voice Isolation, as Final Cut's: the voice kept (with a fixed, gentle polish) and everything else turned down by
+/// `amount` (0-100): 0 leaves all of it, 100 takes it all out.
+struct VoiceIsolation: Codable, Hashable {
+    var on = true
+    var amount = 100.0
+
+    /// What a file's two made-ahead sounds play at: the voice, and everything else.
+    var mix: (voice: Double, rest: Double) { (1, 1 - min(max(amount, 0), 100) / 100) }
 }
 
 /// Green screen (or blue): that colour taken out of the picture. `threshold` (0-100) is how much of it goes,
@@ -809,6 +880,10 @@ extension Project {
                 if ids.contains(c.id), c.playsSource {
                     let before = c.duration
                     c.retime(snap: snapFrame, minimum: 1 / fps, change)
+                    // Never past the end of its footage (a ramp left behind could have reached it).
+                    if let limit = sourceLimit(c), !c.isRamped, c.sourceStart + c.sourceLength > limit + 1e-6 {
+                        c.duration = max(snapFrame(c.timelineSpan(from: c.sourceStart, to: limit)), 1 / fps)
+                    }
                     c.start += shift
                     shift += c.duration - before
                 } else if ids.contains(c.id) {
@@ -838,19 +913,24 @@ extension Project {
             guard abs(shift) > 1e-9 else { continue }
             // Only the next clip along can be touching or run into; ones further on are reached through it.
             guard !isLocked(q.track) else { continue }
-            let after = clips.filter { $0.trackID == q.track && edited[$0.id] == nil && $0.start >= q.oldEnd - touch }
-            guard let nearest = after.map(\.start).min() else { continue }
-            for c in after where c.start <= nearest + 1e-9 && out[c.id] == nil {
+            // The next clip along, edited ones included: an edited clip next in line carries itself (and what's
+            // after it rides with its own end), so nothing is reached past it.
+            let following = clips.filter { $0.trackID == q.track && $0.start >= q.oldEnd - touch }
+            guard let nearest = following.map(\.start).min() else { continue }
+            if following.contains(where: { edited[$0.id] != nil && $0.start <= nearest + 1e-9 }) { continue }
+            for c in following where edited[c.id] == nil && c.start <= nearest + 1e-9 {
                 let touching = abs(c.start - q.oldEnd) <= touch
                 let runInto = shift > 0 && c.start < q.newEnd - 1e-9
                 guard touching || runInto else { continue }
                 let s = q.newEnd - c.start
-                for id in linked([c.id]) where edited[id] == nil && out[id] == nil {
+                for id in linked([c.id]) where edited[id] == nil {
                     guard var m = clip(id) else { continue }
-                    let oldEnd = m.end
+                    // Pushed by more than one edit: the one that moves it furthest.
+                    if let already = out[id], already.start >= m.start + s - 1e-9 { continue }
+                    let oldEnd = out[id]?.end ?? m.end
                     m.start += s
                     out[id] = m
-                    queue.append((m.trackID, oldEnd, m.end))
+                    queue.append((m.trackID, clip(id)?.end ?? oldEnd, m.end))
                 }
             }
         }
@@ -914,6 +994,66 @@ extension Project {
         let d = max(head, tail)
         guard d >= frame else { return nil }
         return head >= tail ? (cut - d, cut, true) : (cut, cut + d, false)
+    }
+
+    /// Final Cut's way of making room: a dissolve into a clip that has too little unused footage on either side of the
+    /// cut trims that much off the start of the clip coming in (and its sound), and everything after it on those tracks
+    /// moves up to close the gap, so the transition uses real footage and the edit gets that much shorter.
+    mutating func makeRoomForTransitions(into ids: Set<UUID>) {
+        let frame = 1 / fps
+        // Latest first, so closing one gap never moves a cut not yet looked at.
+        for id in ids.sorted(by: { (clip($0)?.start ?? 0) > (clip($1)?.start ?? 0) }) {
+            guard let b = clip(id), let t = b.transitionIn, t.kind != .dipToBlack, b.playsSource, !b.isRamped,
+                  !isLocked(b.trackID), let a = previous(touching: b) else { continue }
+            let want = min(t.duration, a.duration, b.duration - frame)
+            let head = headRoom(b)
+            guard want > max(head, tailRoom(a)) + 1e-6 else { continue }
+            let need = snapFrame(want - head)
+            guard need > 1e-9, b.duration - need >= frame else { continue }
+            let group = linked([b.id])
+            let oldEnd = b.end
+            for i in clips.indices where group.contains(clips[i].id) && clips[i].playsSource && !clips[i].isRamped {
+                clips[i].sourceStart += need * clips[i].speed
+                clips[i].duration -= need
+                clips[i].clampFades()
+            }
+            _ = pullLeft(on: b.trackID, from: oldEnd, by: need)
+        }
+    }
+
+    /// How a video transition reaches the sound attached to its clips, as in Final Cut: a dissolve or wipe crossfades
+    /// the two sounds over the same stretch (each playing on into it as its picture does), a dip to black fades the
+    /// sound down to the cut and back up. Only sound that's linked to the video, on one track, and lined up with it.
+    func audioCrossfade(_ c: Clip) -> AudioCrossfade {
+        var x = AudioCrossfade()
+        guard c.kind == .audio, let link = c.linkID, !c.isRamped, !c.playsBackwards, c.playsSource else { return x }
+        let tol = 0.5 / fps
+        func picture(_ link: UUID?) -> Clip? { clips.first { $0.linkID == link && $0.linkID != nil && $0.kind == .video } }
+        func sound(_ v: Clip) -> Clip? { clips.first { $0.linkID == v.linkID && $0.linkID != nil && $0.kind == .audio && $0.trackID == c.trackID } }
+        guard let v = picture(link) else { return x }
+        // Coming in.
+        if abs(v.start - c.start) <= tol, let a = previous(touching: v), let aSound = sound(a), abs(aSound.end - c.start) <= tol,
+           !aSound.isRamped, let span = transitionSpan(from: a, into: v), let kind = v.transitionIn?.kind {
+            if kind == .dipToBlack {
+                x.fadeIn = (c.start, min(span.end, c.end), false)
+            } else {
+                let lead = span.fromHead ? min(v.start - span.start, headRoom(c)) : 0
+                x.leadIn = max(0, lead)
+                x.fadeIn = (c.start - x.leadIn, min(span.end, c.end), true)
+            }
+        }
+        // Going out.
+        if abs(v.end - c.end) <= tol, let b = next(touching: v), let bSound = sound(b), abs(bSound.start - c.end) <= tol,
+           !bSound.isRamped, let span = transitionSpan(from: v, into: b), let kind = b.transitionIn?.kind {
+            if kind == .dipToBlack {
+                x.fadeOut = (max(span.start, c.start), c.end, false)
+            } else {
+                let tail = span.fromHead ? 0 : min(span.end - v.end, tailRoom(c))
+                x.tailOut = max(0, tail)
+                x.fadeOut = (max(span.start, c.start), c.end + x.tailOut, true)
+            }
+        }
+        return x
     }
 
     /// How transitions on either side of a clip change the way it's drawn.

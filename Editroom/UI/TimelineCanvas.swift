@@ -49,7 +49,7 @@ final class TimelineCanvas: NSView {
 
     // MARK: Interaction state
 
-    private enum Zone { case body, left, right, fadeIn, fadeOut, gain }
+    private enum Zone { case body, left, right, fadeIn, fadeOut, gain, transitionEdge }
 
     private struct Hit {
         let clip: Clip
@@ -79,6 +79,11 @@ final class TimelineCanvas: NSView {
         case marker(id: UUID, startX: CGFloat, moved: Bool)
         /// One end of the in/out range.
         case rangeEdge(isIn: Bool)
+        /// The outer edge of a transition's mark: its length, measured from the cut (a dip sits across it).
+        /// `base` is the edit before the drag: each step starts from it, so room made for a longer length gives the
+        /// footage back as the length comes down again.
+        /// `outward` is +1 for an edge after the cut, -1 for one before it: past the cut the length stays at its least.
+        case transitionEdge(into: UUID, cut: Double, outward: Double, dip: Bool, base: Project)
     }
 
     private var drag = Drag.none
@@ -320,8 +325,41 @@ final class TimelineCanvas: NSView {
         return (db * 10).rounded() / 10
     }
 
+    /// A transition's mark on the picture and on the sound it crossfades: the clip it goes into, the mark, and the cut.
+    private func transitionMarks() -> [(into: Clip, rect: CGRect, cut: Double, dip: Bool)] {
+        let project = model.project
+        var out: [(into: Clip, rect: CGRect, cut: Double, dip: Bool)] = []
+        for b in project.clips where b.transitionIn != nil && b.kind != .audio && !project.isLocked(b.trackID) {
+            guard let a = project.previous(touching: b), let span = project.transitionSpan(from: a, into: b) else { continue }
+            var bands = [rect(for: b)].compactMap { $0 }
+            if b.linkID != nil {
+                for s in project.clips where s.kind == .audio && s.linkID == b.linkID && project.audioCrossfade(s).fadeIn != nil {
+                    if let band = rect(for: s) { bands.append(band) }
+                }
+            }
+            for band in bands {
+                let r = CGRect(x: x(span.start), y: band.minY + 3, width: max(4, x(span.end) - x(span.start)), height: band.height - 6)
+                out.append((b, r, b.start, b.transitionIn?.kind == .dipToBlack))
+            }
+        }
+        return out
+    }
+
+    /// Near a transition mark's edge away from the cut (the edge on the cut trims the clips).
+    private func transitionEdgeHit(at p: CGPoint) -> Hit? {
+        let cutX = { (c: Double) in self.x(c) }
+        for m in transitionMarks() where p.y >= m.rect.minY && p.y <= m.rect.maxY {
+            let cx = cutX(m.cut)
+            for ex in [m.rect.minX, m.rect.maxX] where abs(ex - cx) > 6 && abs(p.x - ex) <= 4 {
+                return Hit(clip: m.into, zone: .transitionEdge, rect: m.rect)
+            }
+        }
+        return nil
+    }
+
     private func hit(at p: CGPoint) -> Hit? {
         guard p.y >= TimelineLayout.ruler else { return nil }
+        if let h = transitionEdgeHit(at: p) { return h }
         for c in model.project.clips where !model.project.isLocked(c.trackID) {
             guard let r = rect(for: c), r.contains(p) else { continue }
             // Fade dots only for fades set (in the inspector): an unset fade has no dot to catch the
@@ -418,7 +456,7 @@ final class TimelineCanvas: NSView {
         } else if let h = hit(at: p) {
             newHover = (h.clip.id, h.zone)
             switch h.zone {
-            case .left, .right: newCursor = .resizeLeftRight
+            case .left, .right, .transitionEdge: newCursor = .resizeLeftRight
             case .fadeIn, .fadeOut: newCursor = .pointingHand
             case .gain: newCursor = .resizeUpDown
             case .body: newCursor = .arrow
@@ -511,6 +549,10 @@ final class TimelineCanvas: NSView {
 
         let group = model.project.unlocked(model.project.linked([h.clip.id]))
         switch h.zone {
+        case .transitionEdge:
+            if !model.selection.contains(h.clip.id) { model.selection = group }
+            model.commitLive()
+            drag = .transitionEdge(into: h.clip.id, cut: h.clip.start, outward: p.x < x(h.clip.start) ? -1 : 1, dip: h.clip.transitionIn?.kind == .dipToBlack, base: model.project)
         case .body:
             if extend {
                 if model.selection.contains(h.clip.id) { model.selection.subtract(group) } else { model.selection.formUnion(group) }
@@ -600,6 +642,18 @@ final class TimelineCanvas: NSView {
             model.updateMarkerLive(id) { $0.time = snapped }
             scrubReadout = snapped
             needsDisplay = true
+        case .transitionEdge(let id, let cut, let outward, let dip, let base):
+            let fps = model.project.fps
+            let reach = max(0, (time(atX: p.x) - cut) * outward) * (dip ? 2 : 1)
+            let length = min(5, max(0.1, (reach * fps).rounded() / fps))
+            model.live(autoCommit: false) { proj in
+                proj = base
+                if let i = proj.index(of: id) { proj.clips[i].transitionIn?.duration = length }
+                proj.makeRoomForTransitions(into: proj.unlocked([id]))
+            }
+            bubble = (String(format: "%.2fs", length), CGPoint(x: p.x, y: p.y - 22))
+            NSCursor.resizeLeftRight.set()
+            needsDisplay = true
         case .rangeEdge(let isIn):
             var t = max(0, time(atX: p.x))
             if let s = snap([t], to: model.project.snapTargets(excluding: []) + [model.playhead], pixels: 6) { t += s.delta }
@@ -680,6 +734,8 @@ final class TimelineCanvas: NSView {
             scrubReadout = nil
             model.commitLive()
         case .fade, .gain:
+            model.commitLive()
+        case .transitionEdge:
             model.commitLive()
         default:
             break
@@ -1389,8 +1445,41 @@ final class TimelineCanvas: NSView {
             ctx.strokePath()
             ctx.restoreGState()
             ctx.addPath(path)
-            ctx.setStrokeColor(NSColor.white.withAlphaComponent(model.selection.contains(b.id) ? 1 : 0.75).cgColor)
-            ctx.setLineWidth(1.5)
+            let grabbed: Bool = {
+                if case .transitionEdge(let id, _, _, _, _) = drag { return id == b.id }
+                return hover?.id == b.id && hover?.zone == .transitionEdge
+            }()
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(model.selection.contains(b.id) || grabbed ? 1 : 0.75).cgColor)
+            ctx.setLineWidth(grabbed ? 2 : 1.5)
+            ctx.strokePath()
+        }
+
+        // The same transition on the sound it crossfades: a fainter copy over the same stretch, nothing to grab.
+        for b in project.clips where b.kind == .audio && !lifted.contains(b.id) {
+            guard project.audioCrossfade(b).fadeIn != nil, let band = rect(for: b),
+                  let v = project.clips.first(where: { $0.kind == .video && $0.linkID != nil && $0.linkID == b.linkID }),
+                  let a = project.previous(touching: v), let span = project.transitionSpan(from: a, into: v) else { continue }
+            let r = CGRect(x: x(span.start), y: band.minY + 3, width: max(4, x(span.end) - x(span.start)), height: band.height - 6)
+            guard r.maxX > 0, r.minX < bounds.width else { continue }
+            let path = CGPath(roundedRect: r, cornerWidth: 4, cornerHeight: 4, transform: nil)
+            ctx.saveGState()
+            ctx.addPath(path)
+            ctx.clip()
+            ctx.setFillColor(NSColor(white: 0, alpha: 0.2).cgColor)
+            ctx.fill(r)
+            ctx.setStrokeColor(NSColor(white: 1, alpha: 0.18).cgColor)
+            ctx.setLineWidth(2)
+            var sx = r.minX - r.height
+            while sx < r.maxX {
+                ctx.move(to: CGPoint(x: sx, y: r.maxY))
+                ctx.addLine(to: CGPoint(x: sx + r.height, y: r.minY))
+                sx += 7
+            }
+            ctx.strokePath()
+            ctx.restoreGState()
+            ctx.addPath(path)
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(model.selection.contains(v.id) ? 0.6 : 0.35).cgColor)
+            ctx.setLineWidth(1)
             ctx.strokePath()
         }
 

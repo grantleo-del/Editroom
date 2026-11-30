@@ -86,19 +86,19 @@ final class PlaybackEngine {
         if key != audioKey {
             audioKey = key
             // Each track's sound is read at the rate most of it is in (by length), so it isn't resampled on the way.
-            var lanes: [UUID: (track: CMPersistentTrackID, rate: Double)] = [:]
-            for (id, compTrack) in sound?.audioTracks ?? [:] {
+            var lanes: [UUID: (tracks: [CMPersistentTrackID], rate: Double)] = [:]
+            for (id, compTracks) in sound?.audioTracks ?? [:] {
                 var lengths: [Double: Double] = [:]
                 for c in key.clips where c.trackID == id {
                     guard let asset = c.assetID, let rate = media.runtimes[asset]?.audioRate, rate > 0 else { continue }
                     lengths[rate, default: 0] += c.duration
                 }
                 let rate = lengths.max { $0.value < $1.value }.map(\.key).flatMap { (8000...192_000).contains($0) ? $0 : nil } ?? 48000
-                lanes[id] = (compTrack, rate)
+                lanes[id] = (compTracks, rate)
             }
             // Every audio track has its renderer from the start, sound or not, so sound moved onto an empty
             // track while playing never adds one (which would interrupt the others for a moment).
-            for t in project.audioTracks where lanes[t.id] == nil { lanes[t.id] = (kCMPersistentTrackID_Invalid, 48000) }
+            for t in project.audioTracks where lanes[t.id] == nil { lanes[t.id] = ([], 48000) }
             audio.load(sound.flatMap { $0.hasAudio ? $0.composition : nil }, mix: sound?.audioMix, duration: project.duration, tracks: lanes)
         }
         audio.setAudible(Dictionary(uniqueKeysWithValues: project.audioTracks.map { ($0.id, project.isAudible($0)) }))
@@ -192,6 +192,8 @@ final class PlaybackEngine {
 
     func pause() {
         player.pause()
+        // Where it stopped is where the picture belongs now (frames from elsewhere are kept off; see `take`).
+        if !isSeeking { targetTime = clamp(currentTime) }
         retire()
         audio.stop()
         afterSeek = .none
@@ -632,6 +634,13 @@ final class PlaybackEngine {
         // Playing, a frame from somewhere else (a player just handed an edit drew one elsewhere before it
         // got to the playhead) is never shown: the last frame stays up instead.
         if isPlaying, frame != nil, shown.isNumeric, t.isNumeric, abs(shown.seconds - t.seconds) > 3 / max(fps, 1) { return nil }
+        // Paused, a frame from anywhere but the playhead (one decoded before a pause, arriving after a jump that
+        // already showed the right picture) is dropped too: it would flash the old place for a frame.
+        let near = seekingExact ? 2.5 / max(fps, 1) : 0.8
+        if !isPlaying, frame != nil, shown.isNumeric, abs(shown.seconds - targetTime) > near {
+            Self.log.debug("Dropped a frame from \(shown.seconds, format: .fixed(precision: 3)) (playhead \(self.targetTime, format: .fixed(precision: 3)))")
+            return nil
+        }
         if frame != nil {
             lastFrame = frame
             lastPlayerFrame = frame
@@ -673,6 +682,9 @@ final class PlaybackEngine {
         }
         scrubNext = (at, pictures, nil)
         drawScrubFrame()
+        // The picture belongs here now: a seek still landing somewhere else (the one a pause makes) goes on to here
+        // when it lands, and its frame from the old place is kept off the viewer (see `take`).
+        targetTime = clamp(t)
         return true
     }
 

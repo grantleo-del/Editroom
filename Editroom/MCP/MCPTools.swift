@@ -39,6 +39,16 @@ enum MCPTools {
             "annotations": ["readOnlyHint": readOnly, "destructiveHint": false, "openWorldHint": false],
         ]
     }
+    /// What an export with a loudness target came out at, measured from the file.
+    static func loudnessJSON(_ r: LoudnessMeter.Result, target: Double?) -> [String: Any] {
+        var d: [String: Any] = ["loudness_lufs": NSDecimalNumber(string: String(format: "%.1f", r.lufs)),
+                                "true_peak_dbtp": NSDecimalNumber(string: String(format: "%.1f", r.truePeakDB))]
+        if let target, abs(r.lufs - target) > 1 {
+            d["note"] = String(format: "The target was %.0f LUFS; the sound is too quiet or too short to reach it.", target)
+        }
+        return d
+    }
+
     private static func num(_ d: String) -> [String: Any] { ["type": "number", "description": d] }
     private static func str(_ d: String) -> [String: Any] { ["type": "string", "description": d] }
 
@@ -460,7 +470,13 @@ enum MCPTools {
                         })
                     } else {
                         let path = (look as NSString).expandingTildeInPath
-                        guard BuiltInLook.named(look) != nil || (path.hasSuffix(".cube") && GradeBaker.cubeFile(path) != nil) else {
+                        if BuiltInLook.named(look) == nil, path.lowercased().hasSuffix(".cube") {
+                            guard FileManager.default.fileExists(atPath: path) else { throw MCPToolError("No file at \(path).") }
+                            guard GradeBaker.cubeFile(path) != nil else {
+                                throw MCPToolError("\((path as NSString).lastPathComponent) isn't a 3D .cube LUT Editroom can read (it needs a LUT_3D_SIZE line and that many³ rows of three numbers).")
+                            }
+                        }
+                        guard BuiltInLook.named(look) != nil || (path.lowercased().hasSuffix(".cube") && GradeBaker.cubeFile(path) != nil) else {
                             throw MCPToolError("No look called \(look). list_looks has the built-in ones.")
                         }
                         edits.append(.look(id, name: BuiltInLook.named(look) != nil ? look : path))
@@ -804,7 +820,8 @@ enum MCPTools {
             for (r, v) in hs.shifts where !v.isZero { ranges[r.rawValue] = ["hue": v.hue, "saturation": v.saturation, "lightness": v.lightness] }
             d["hue_saturation"] = ["on": hs.on, "ranges": ranges] as [String: Any]
         }
-        if let lv = c.levels { d["levels"] = ["on": lv.on, "black": lv.black, "white": lv.white] as [String: Any] }
+        if let lv = c.levels { d["levels"] = ["on": lv.on, "black": lv.black, "white": lv.white, "midtones": (lv.midPoint * 10).rounded() / 10] as [String: Any] }
+        if let e = c.voiceIsolation { d["voice_isolation"] = ["on": e.on, "amount": e.amount] as [String: Any] }
         if let k = c.greenScreen {
             d["green_screen"] = ["on": k.on, "screen": k.blue ? "blue" : "green", "threshold": round3(k.threshold), "feather": round3(k.feather)] as [String: Any]
         }
@@ -881,7 +898,7 @@ extension MCPTools {
                   "height": ["type": "integer", "description": "Output height in pixels (for vertical, square and portrait: the short side), e.g. 720, 1080, 2160. Default: the sequence's."],
                   "codec": ["type": "string", "enum": ["h264", "hevc"]], "quality": ["type": "string", "enum": ["high", "web"]],
                   "include_audio": ["type": "boolean", "description": "Default true."],
-                  "loudness": num("Target loudness in LUFS: -14 for YouTube and social, -16 for podcasts, -23 for broadcast. Leave out to keep the levels."),
+                  "loudness": num("Target loudness in LUFS: -14 for YouTube and social, -16 for podcasts, -23 for broadcast. Peaks are limited to −1 dBTP, as Premiere does; the result says the loudness reached. Leave out to keep the levels."),
                   "range_only": ["type": "boolean", "description": "Just the in/out range (see set_in_out)."],
                   "reframe_x": num("For a crop: which part to keep, 0 (left) to 1 (right). Default 0.5."),
                   "reframe_y": num("For a crop: 0 (top) to 1 (bottom). Default 0.5."),
@@ -895,13 +912,14 @@ extension MCPTools {
             tool("delete_markers", "Delete markers", "Removes markers.", ["marker_ids": ["type": "array", "items": ["type": "string"]], "all": ["type": "boolean", "description": "Remove every marker."]]),
             tool("set_in_out", "Set in and out", "The in/out range: what Loop plays and what export can be limited to (range_only).",
                  ["in": num("Timeline seconds."), "out": num("Timeline seconds."), "clear": ["type": "boolean", "description": "Remove the range."]]),
-            tool("set_effects", "Hue/saturation, levels, mask and green screen",
-                 "Effects on a video, photo or solid. hue_saturation (video and photos): Photoshop's Hue/Saturation, for all colors (range master) or one range of them. levels (video and photos): black and white points, 0...255. mask: a rectangle on the clip's picture (before set_transform moves and scales it, so it goes with it), corners 100 for fully round (a circle when square), a shadow under it; a rounded mask with a shadow plus a smaller scale makes a picture-in-picture. green_screen: takes the green (or blue) screen out of the picture, showing what's on the tracks below. Give an object to add or change one (leave out what shouldn't change); {\"remove\": true} takes it off.",
+            tool("set_effects", "Hue/saturation, levels, mask, green screen and voice isolation",
+                 "Effects on a video, photo or solid, and Voice Isolation on sound. voice_isolation (a sound clip, or a video's linked sound): as Final Cut's, keeps the voice and takes out everything else (noise, room, music); amount (0...100, default 100: all of it out); it's made in the background the first time. hue_saturation (video and photos): Photoshop's Hue/Saturation, for all colors (range master) or one range of them. levels (video and photos): black and white points, 0...255. mask: a rectangle on the clip's picture (before set_transform moves and scales it, so it goes with it), corners 100 for fully round (a circle when square), a shadow under it; a rounded mask with a shadow plus a smaller scale makes a picture-in-picture. green_screen: takes the green (or blue) screen out of the picture, showing what's on the tracks below. Give an object to add or change one (leave out what shouldn't change); {\"remove\": true} takes it off.",
                  ["clip_id": str("A video, photo or solid clip's id."),
                   "hue_saturation": ["type": "object", "description": "remove (true takes it off), on (boolean), range (master, reds, yellows, greens, cyans, blues or magentas; default master), hue (degrees, -180...180), saturation (-100...100), lightness (-100...100). Each range keeps its own values."],
-                  "levels": ["type": "object", "description": "remove (true takes it off), on (boolean), black (0...254: this and darker becomes black), white (1...255: this and brighter becomes white)."],
+                  "levels": ["type": "object", "description": "remove (true takes it off), on (boolean), black (0...254: this and darker becomes black), white (1...255: this and brighter becomes white), midtones (on the same 0...255 scale, between black and white: halfway leaves the midtones, nearer black brightens them, nearer white darkens them; it keeps them in proportion if black or white move after). Give black and white first when changing them too."],
                   "mask": ["type": "object", "description": "remove (true takes it off), on (boolean), x and y (its centre, 0...1 from the top left of the frame), width and height (0...1 of the frame), corners (0...100, 100 fully round), feather (soft edge, points for a 1080-pixel-tall frame, 0...200), shadow (0...100, a soft shadow under it; 0 none)."],
-                  "green_screen": ["type": "object", "description": "remove (true takes it off), on (boolean), screen (green or blue), threshold (0...100, how much goes; default 40), feather (0...100, how soft the edge; default 10)."]],
+                  "green_screen": ["type": "object", "description": "remove (true takes it off), on (boolean), screen (green or blue), threshold (0...100, how much goes; default 40), feather (0...100, how soft the edge; default 10)."],
+                  "voice_isolation": ["type": "object", "description": "remove (true takes it off), on (boolean), amount (0...100: how much of everything but the voice is taken out; default 100)."]],
                  required: ["clip_id"]),
             tool("set_transform", "Position, scale and zoom", "Moves and scales a video, photo or solid in the frame, for reframing (keeping a subject in a vertical crop, a picture-in-picture). With zoom, it animates over the clip between the full frame and this scale and framing: pushing in on a moment, or following the action in a screen recording. A title's place is set with set_title_style.",
                  ["clip_id": str("A clip's id."), "scale": num("1 fits the frame; 2 is twice as big (0.05...10). With zoom, how far in it goes (default 2)."),
@@ -1024,7 +1042,10 @@ extension MCPTools {
                     try? await Task.sleep(nanoseconds: 500_000_000)
                     guard let item = model.exports.items.first(where: { $0.url == url }) else { break }
                     switch item.status {
-                    case .done: out["status"] = "done"; return json(out)
+                    case .done:
+                        out["status"] = "done"
+                        if let r = item.reached { out.merge(Self.loudnessJSON(r, target: item.settings.loudness)) { $1 } }
+                        return json(out)
                     case .failed(let why): throw MCPToolError("The export failed: \(why)")
                     case .cancelled: out["status"] = "cancelled"; return json(out)
                     default: continue
@@ -1044,6 +1065,7 @@ extension MCPTools {
                 case .cancelled: "cancelled"
                 }
                 var d: [String: Any] = ["file": item.url.path, "status": status]
+                if let r = item.reached { d.merge(Self.loudnessJSON(r, target: item.settings.loudness)) { $1 } }
                 if item.status == .running { d["progress"] = NSDecimalNumber(string: String(format: "%.2f", model.exports.progress)) }
                 return d
             }
@@ -1137,9 +1159,31 @@ extension MCPTools {
 
         case "set_effects":
             let c = try clipArg(args, p)
+            func removes(_ v: Any?) -> Bool { v as? Bool == false || (v as? [String: Any])?["remove"] as? Bool == true }
+            // Voice Isolation goes on the sound: this clip if it's sound, else the sound linked to it.
+            var enhanceEdits: [MagicEdit] = []
+            if args["voice_isolation"] != nil {
+                let sounds = c.kind == .audio ? [c] : p.clips.filter { $0.kind == .audio && $0.linkID != nil && $0.linkID == c.linkID }
+                guard !sounds.isEmpty else { throw MCPToolError("\(p.name(of: c)) has no sound to enhance.") }
+                for snd in sounds {
+                    var e: VoiceIsolation? = snd.voiceIsolation
+                    if removes(args["voice_isolation"]) { e = nil } else if let o = args["voice_isolation"] as? [String: Any] {
+                        var v = e ?? VoiceIsolation()
+                        v.on = o["on"] as? Bool ?? true
+                        if let x = double(o["amount"]) { v.amount = x.clamped(to: 0...100) }
+                        e = v
+                    }
+                    let value = e
+                    enhanceEdits.append(.change(snd.id, "Voice Isolation") { q in if let i = q.index(of: snd.id) { q.clips[i].voiceIsolation = value } })
+                }
+            }
+            if c.kind == .audio {
+                guard !enhanceEdits.isEmpty else { throw MCPToolError("Sound takes voice_isolation; the other effects are for pictures.") }
+                try await perform(enhanceEdits, model, who, draft)
+                return json(clipsJSON([c.id], now()))
+            }
             guard c.isTransformable else { throw MCPToolError(c.kind == .text ? "Titles have their own outline and shadow: set_title_style." : "Sound has no picture.") }
             var mask = c.mask, key = c.greenScreen, shadow = c.dropShadow
-            func removes(_ v: Any?) -> Bool { v as? Bool == false || (v as? [String: Any])?["remove"] as? Bool == true }
             if removes(args["mask"]) { mask = nil } else if let o = args["mask"] as? [String: Any] {
                 var m = mask ?? ClipMask()
                 m.on = o["on"] as? Bool ?? true
@@ -1181,6 +1225,7 @@ extension MCPTools {
                 v.on = o["on"] as? Bool ?? true
                 if let x = double(o["black"]) { v.black = x.clamped(to: 0...254) }
                 if let x = double(o["white"]) { v.white = x.clamped(to: 1...255) }
+                if let x = double(o["midtones"]) { v.midtones = v.midtones(at: x) }
                 if v.white <= v.black { v.white = min(255, v.black + 1) }
                 levels = v
             }
@@ -1192,7 +1237,7 @@ extension MCPTools {
                 q.clips[i].dropShadow = s
                 q.clips[i].hueSaturation = hs
                 q.clips[i].levels = lv
-            }], model, who, draft)
+            }] + enhanceEdits, model, who, draft)
             return json(clipsJSON([c.id], now()))
 
         case "set_transform":

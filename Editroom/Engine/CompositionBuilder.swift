@@ -9,24 +9,41 @@ struct BuiltTimeline {
     let duration: Double
     let signature: Int
     let hasAudio: Bool
-    /// Each timeline audio track's composition track (only tracks with sound on them).
-    var audioTracks: [UUID: CMPersistentTrackID] = [:]
+    /// Each timeline audio track's composition tracks (only tracks with sound on them): one, or more where
+    /// sounds overlap under a transition.
+    var audioTracks: [UUID: [CMPersistentTrackID]] = [:]
 }
 
 /// A tiny black movie stretched under everything so the composition always has video to drive rendering.
 enum BaseVideo {
-    static var track: AVAssetTrack?
-    static var range = CMTimeRange.zero
-    private static var asset: AVURLAsset?
+    /// The file, its track and the track's length, from the one load.
+    private struct Loaded {
+        let asset: AVURLAsset
+        let track: AVAssetTrack
+        let range: CMTimeRange
+    }
 
-    static func load() async {
-        guard track == nil, let url = Bundle.main.url(forResource: "Base", withExtension: "mp4") else { return }
+    /// Loaded once, however many ask at the same time (each tab's editor, the self-test): two loads at once used to
+    /// each keep their own file, and could leave the track of the one let go, which can't be read. The base video then
+    /// silently dropped out of the composition, and exports stopped at the last clip (a title or solid at the end cut).
+    private static let loading = Task<Loaded?, Never> {
+        guard let url = Bundle.main.url(forResource: "Base", withExtension: "mp4") else { return nil }
         let a = AVURLAsset(url: url)
         guard let t = try? await a.loadTracks(withMediaType: .video).first,
-              let r = try? await t.load(.timeRange) else { return }
-        asset = a
-        range = r
-        track = t
+              let r = try? await t.load(.timeRange) else { return nil }
+        return Loaded(asset: a, track: t, range: r)
+    }
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var loaded: Loaded?
+
+    static var track: AVAssetTrack? { lock.lock(); defer { lock.unlock() }; return loaded?.track }
+    static var range: CMTimeRange { lock.lock(); defer { lock.unlock() }; return loaded?.range ?? .zero }
+
+    static func load() async {
+        let l = await loading.value
+        lock.lock()
+        loaded = l
+        lock.unlock()
     }
 }
 
@@ -182,15 +199,14 @@ enum CompositionBuilder {
 
         // Audio
         var mixParams: [AVMutableAudioMixInputParameters] = []
-        var audioTracks: [UUID: CMPersistentTrackID] = [:]
+        var audioTracks: [UUID: [CMPersistentTrackID]] = [:]
         if includeAudio {
             for track in project.audioTracks where keepAllTracks || project.isAudible(track) {
                 hasher.combine(track.id)
                 let audible = keepAllTracks || project.isAudible(track)
                 let clips = project.clips.filter { $0.trackID == track.id && $0.kind == .audio }.sorted { $0.start < $1.start }
-                var compTrack: AVMutableCompositionTrack?
-                var params: AVMutableAudioMixInputParameters?
-                var cursor = CMTime.zero
+                // Sounds crossing under a transition overlap, so they take turns on two (or more) composition tracks.
+                var rolls: [(track: AVMutableCompositionTrack, params: AVMutableAudioMixInputParameters, cursor: CMTime)] = []
                 let trackGain = audible ? dbToLinear(track.gainDB) : 0
                 // Ducking under another track: the level follows that track's sound.
                 let duckSpans: [(start: Double, end: Double)]? = !audible ? nil : track.duckUnder.flatMap { voice in
@@ -213,44 +229,83 @@ enum CompositionBuilder {
                         sourceRange = r.range
                         hasher.combine(-2)
                     }
-                    if compTrack == nil {
-                        compTrack = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
-                        if let ct = compTrack {
+                    // Under a transition the sound plays on past its edges, as its picture does.
+                    let x = project.audioCrossfade(clip)
+                    let edges = clip
+                    if x.leadIn > 0 || x.tailOut > 0 {
+                        clip.start -= x.leadIn
+                        clip.sourceStart = edges.sourceTime(at: clip.start)
+                        clip.duration += x.leadIn + x.tailOut
+                    }
+                    // Voice Isolation: the file's two made-ahead sounds (the voice, everything else), each at its share,
+                    // in place of the file's own sound. Until they're made it plays as it was (a rebuild follows).
+                    var sources: [(track: AVAssetTrack, range: CMTimeRange, share: Double)] = [(src, sourceRange, 1)]
+                    if let e = clip.voiceIsolation, e.on, !clip.playsBackwards {
+                        if let stems = media.enhancedAudio(id) {
+                            let mix = e.mix
+                            sources = zip(stems, [mix.voice, mix.rest]).filter { $0.1 > 0.001 }.map { ($0.0.track, $0.0.range, $0.1) }
+                            hasher.combine(e)
+                        } else {
+                            hasher.combine(-3)
+                        }
+                    }
+                    hash(clip, media: media, into: &hasher)
+                    hasher.combine(x)
+                    let gain = Float(trackGain * dbToLinear(clip.gainDB))
+                    let spans = duckSpans ?? []
+                    for source in sources {
+                        let at = time(clip.start)
+                        if !rolls.contains(where: { $0.cursor <= at }) {
+                            guard let ct = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else { continue }
                             let p = AVMutableAudioMixInputParameters(track: ct)
                             p.audioTimePitchAlgorithm = .spectral
-                            params = p
                             mixParams.append(p)
-                            audioTracks[track.id] = ct.trackID
+                            audioTracks[track.id, default: []].append(ct.trackID)
+                            rolls.append((ct, p, .zero))
                         }
-                    }
-                    guard let ct = compTrack, let p = params, insert(clip, source: src, range: sourceRange, into: ct, cursor: &cursor) else { continue }
-                    hash(clip, media: media, into: &hasher)
-
-                    let gain = Float(trackGain * dbToLinear(clip.gainDB))
-                    if let spans = duckSpans, !spans.isEmpty {
-                        // Fades and ducking together, as short linear pieces every 50ms.
-                        let step = 0.05
-                        var t0 = clip.start
-                        func level(_ t: Double) -> Float {
-                            gain * Float(clip.fadeGain(at: t) * AudioLevels.duckGain(at: t, spans: spans, low: duckLow))
+                        guard let r = rolls.firstIndex(where: { $0.cursor <= at }),
+                              insert(clip, source: source.track, range: source.range, into: rolls[r].track, cursor: &rolls[r].cursor) else { continue }
+                        let p = rolls[r].params
+                        // Its volume is set up to its scheduled end (a crossfade's included) even where its media runs out
+                        // sooner, and two ramps may never overlap on one track (AVFoundation throws, issue #22): the next
+                        // sound starts on this track no earlier.
+                        rolls[r].cursor = CMTimeMaximum(rolls[r].cursor, time(clip.end))
+                        let gain = gain * Float(source.share)
+                        if !spans.isEmpty || !x.isNone {
+                            // Fades, crossfades and ducking together, as short linear pieces every 50ms (finer through a crossfade).
+                            var t0 = clip.start
+                            func level(_ t: Double) -> Float {
+                                let own = edges.fadeGain(at: min(max(t, edges.start), edges.end))
+                                let duck = spans.isEmpty ? 1 : AudioLevels.duckGain(at: t, spans: spans, low: duckLow)
+                                return gain * Float(own * x.gain(at: t) * duck)
+                            }
+                            func inFade(_ t: Double) -> Bool {
+                                [x.fadeIn, x.fadeOut].contains { f in f.map { t >= $0.start - 1e-6 && t < $0.end } ?? false }
+                            }
+                            while t0 < clip.end - 1e-4 {
+                                // The last piece takes in any sliver left, so none is too short to be a time range.
+                                var t1 = min(clip.end, t0 + (inFade(t0) ? 1.0 / 60 : 0.05))
+                                if clip.end - t1 < 1e-4 { t1 = clip.end }
+                                p.setVolumeRamp(fromStartVolume: level(t0), toEndVolume: level(t1), timeRange: CMTimeRange(start: time(t0), end: time(t1)))
+                                t0 = t1
+                            }
+                            continue
                         }
-                        while t0 < clip.end - 1e-6 {
-                            let t1 = min(clip.end, t0 + step)
-                            p.setVolumeRamp(fromStartVolume: level(t0), toEndVolume: level(t1), timeRange: CMTimeRange(start: time(t0), end: time(t1)))
-                            t0 = t1
+                        let start = time(clip.start), end = time(clip.end)
+                        let fi = min(time(clip.fadeIn), end - start)
+                        let fo = min(time(clip.fadeOut), end - start - fi)
+                        if fi > .zero {
+                            ramp(p, from: start, duration: fi, gain: gain, curve: clip.inCurve, rising: true)
                         }
-                        continue
-                    }
-                    let start = time(clip.start), end = time(clip.end)
-                    let fi = min(time(clip.fadeIn), end - start)
-                    let fo = min(time(clip.fadeOut), end - start - fi)
-                    if fi > .zero {
-                        ramp(p, from: start, duration: fi, gain: gain, curve: clip.inCurve, rising: true)
-                    } else {
-                        p.setVolume(gain, at: start)
-                    }
-                    if fo > .zero {
-                        ramp(p, from: end - fo, duration: fo, gain: gain, curve: clip.outCurve, rising: false)
+                        // Held for exactly its own stretch. A plain setVolume isn't kept until the next one: AVFoundation
+                        // slides from each to the next, so a clip sharing a composition track with a louder one later
+                        // came out louder (the three sounds of an Voice Isolation made that common).
+                        if end - fo > start + fi {
+                            p.setVolumeRamp(fromStartVolume: gain, toEndVolume: gain, timeRange: CMTimeRange(start: start + fi, end: end - fo))
+                        }
+                        if fo > .zero {
+                            ramp(p, from: end - fo, duration: fo, gain: gain, curve: clip.outCurve, rising: false)
+                        }
                     }
                 }
             }

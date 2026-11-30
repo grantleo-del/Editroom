@@ -236,6 +236,7 @@ final class EditorModel: ObservableObject {
         }
         media.onStillLoaded = { [weak self] in self?.setNeedsRebuild() }
         media.onReverseReady = { [weak self] in self?.setNeedsRebuild() }
+        media.onEnhanceReady = { [weak self] in self?.setNeedsRebuild() }
         Task {
             await BaseVideo.load()
             self.setNeedsRebuild()
@@ -2044,7 +2045,7 @@ final class EditorModel: ObservableObject {
             guard let i = p.index(of: id) else { return }
             var t = p.clips[i].transform ?? ClipTransform()
             if t.scale <= 1.01 { t.scale = 2 }
-            t.zoom = .starter(ZoomMove.lastMode, length: p.clips[i].duration)
+            t.zoom = .starter(ZoomMove.newMode, length: p.clips[i].duration)
             p.clips[i].transform = t
         }
         showZoomed(id)
@@ -2052,6 +2053,28 @@ final class EditorModel: ObservableObject {
 
     /// Moves the playhead to where a zooming clip is all the way in, so its framing can be set on the
     /// picture it zooms into. Leaves it if it's there already, and never while playing.
+    /// Scale's diamond with several clips picked: a zoom on for all of them (each fitted to its own length), or off
+    /// for all when they all have one, as one step.
+    func toggleZoom(_ ids: [UUID]) {
+        guard ids.count > 1 else { if let id = ids.first { toggleZoom(id) }; return }
+        let clips = ids.compactMap { project.clip($0) }.filter(\.isTransformable)
+        let allOn = clips.allSatisfy { $0.transform?.zoom != nil }
+        let set = Set(clips.map(\.id))
+        mutate { p in
+            for i in p.clips.indices where set.contains(p.clips[i].id) {
+                if allOn {
+                    p.clips[i].transform?.zoom = nil
+                    if p.clips[i].transform?.isIdentity == true { p.clips[i].transform = nil }
+                } else if p.clips[i].transform?.zoom == nil {
+                    var t = p.clips[i].transform ?? ClipTransform()
+                    if t.scale <= 1.01 { t.scale = 2 }
+                    t.zoom = .starter(ZoomMove.newMode, length: p.clips[i].duration)
+                    p.clips[i].transform = t
+                }
+            }
+        }
+    }
+
     func showZoomed(_ id: UUID) {
         guard !isPlaying, let c = project.clip(id), let z = c.transform?.zoom else { return }
         let u = playhead - c.start
@@ -2338,6 +2361,7 @@ final class EditorModel: ObservableObject {
                     c.gainDB = s.gainDB
                     c.fadeIn = min(s.fadeIn, c.duration); c.fadeOut = min(s.fadeOut, c.duration)
                     c.fadeInCurve = s.fadeInCurve; c.fadeOutCurve = s.fadeOutCurve
+                    c.voiceIsolation = s.voiceIsolation
                 } else if let s = copied.picture {
                     c.fadeIn = min(s.fadeIn, c.duration); c.fadeOut = min(s.fadeOut, c.duration)
                     c.fadeInCurve = s.fadeInCurve; c.fadeOutCurve = s.fadeOutCurve
@@ -2364,13 +2388,13 @@ final class EditorModel: ObservableObject {
             selection.contains(c.id) && (c.transform.map { !$0.isIdentity } ?? false || c.fadeIn > 0 || c.fadeOut > 0
                 || c.gainDB != 0 || c.grade.map { !$0.isNeutral } ?? false || c.hueSaturation.map { !$0.isNeutral } ?? false
                 || c.levels.map { !$0.isNeutral } ?? false || c.mask.map { $0 != ClipMask() } ?? false
-                || c.greenScreen.map { $0 != ChromaKey() } ?? false)
+                || c.greenScreen.map { $0 != ChromaKey() } ?? false || c.voiceIsolation.map { $0 != VoiceIsolation(on: $0.on) } ?? false)
         }
     }
     var canRemoveEffects: Bool {
         project.clips.contains { c in
             selection.contains(c.id) && (c.grade != nil || c.hueSaturation != nil || c.levels != nil || c.mask != nil
-                || c.greenScreen != nil || c.dropShadow != nil)
+                || c.greenScreen != nil || c.dropShadow != nil || c.voiceIsolation != nil)
         }
     }
 
@@ -2388,6 +2412,7 @@ final class EditorModel: ObservableObject {
                 if c.levels != nil { c.levels = LevelsAdjust() }
                 if c.mask != nil { c.mask = ClipMask() }
                 if c.greenScreen != nil { c.greenScreen = ChromaKey() }
+                if c.voiceIsolation != nil { c.voiceIsolation = VoiceIsolation() }
                 p.clips[i] = c
             }
         }
@@ -2403,6 +2428,7 @@ final class EditorModel: ObservableObject {
                 p.clips[i].mask = nil
                 p.clips[i].greenScreen = nil
                 p.clips[i].dropShadow = nil
+                p.clips[i].voiceIsolation = nil
             }
         }
     }
@@ -2630,10 +2656,29 @@ final class EditorModel: ObservableObject {
     }
 
     /// Sets (or with nil removes) the transition into a clip from the one before it.
+    /// A change to the transition into each of several clips (unlocked ones), as one step.
+    func setTransitions(into ids: Set<UUID>, _ change: @escaping (inout Transition?) -> Void) {
+        let ids = project.unlocked(ids)
+        mutate { p in
+            for i in p.clips.indices where ids.contains(p.clips[i].id) { change(&p.clips[i].transitionIn) }
+            p.makeRoomForTransitions(into: ids)
+        }
+    }
+
     func setTransition(into id: UUID, _ transition: Transition?) {
         mutate { p in
             if let i = p.index(of: id) { p.clips[i].transitionIn = transition }
+            p.makeRoomForTransitions(into: [id])
         }
+    }
+
+    /// After a transition's length is dragged: room made for it where there isn't enough footage.
+    func makeRoomForTransitions(into ids: Set<UUID>) {
+        let ids = project.unlocked(ids)
+        var p = project
+        p.makeRoomForTransitions(into: ids)
+        guard p != project else { return }
+        mutate { $0.makeRoomForTransitions(into: ids) }
     }
 
     /// Puts a dissolve on the cut nearest the playhead, looking at selected clips first.
