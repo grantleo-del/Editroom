@@ -219,14 +219,18 @@ struct Clip: Identifiable, Codable, Hashable {
         duration -= d
         if playsSource { sourceStart = max(0, newSource) }
         clampFades()
-        // A zoom stays on the picture it was on.
+        // A zoom or X/Y move stays on the picture it was on.
         transform?.zoom?.shift(by: d, length: duration)
+        transform?.xMove?.shift(by: d, length: duration)
+        transform?.yMove?.shift(by: d, length: duration)
     }
 
     mutating func trimTail(to t: Double) {
         duration = t - start
         clampFades()
         transform?.zoom?.fit(length: duration)
+        transform?.xMove?.fit(length: duration)
+        transform?.yMove?.fit(length: duration)
     }
 }
 
@@ -399,6 +403,10 @@ struct ClipTransform: Codable, Hashable {
     var y = 0.0
     /// Moving between the full frame and this framing over the clip (the zoom button on Scale).
     var zoom: ZoomMove?
+    /// Moving across X over the clip (the keyframe button on X).
+    var xMove: AxisMove?
+    /// Moving down Y over the clip (the keyframe button on Y).
+    var yMove: AxisMove?
 
     var isIdentity: Bool { self == ClipTransform() }
     static let scaleRange = 0.05...10.0
@@ -538,7 +546,7 @@ struct Marker: Codable, Hashable, Identifiable {
 extension Project {
     static let minClip = 1.0 / 60.0
 
-    var duration: Double { clips.map(\.end).max() ?? 0 }
+    var duration: Double { clips.reduce(0) { max($0, $1.end) } }
     var size: CGSize { CGSize(width: width, height: height) }
     var aspect: CGFloat { CGFloat(width) / CGFloat(max(1, height)) }
 
@@ -551,7 +559,9 @@ extension Project {
 
     func clip(_ id: UUID) -> Clip? { clips.first { $0.id == id } }
 
-    func track(_ id: UUID) -> Track? { (videoTracks + audioTracks).first { $0.id == id } }
+    func track(_ id: UUID) -> Track? {
+        videoTracks.first { $0.id == id } ?? audioTracks.first { $0.id == id }
+    }
     func isLocked(_ trackID: UUID) -> Bool { track(trackID)?.locked ?? false }
 
     /// Drops clips on locked tracks.
@@ -951,6 +961,29 @@ extension Project {
         return true
     }
 
+    /// Stationary clip edges that block `changed` from fitting without overlap (e.g. a detached audio tail
+    /// on A1 stopping a sticky video trim on V1). `isRightEdge` marks which side of the blocking clip is hit.
+    func trimBlockers(_ changed: [UUID: Clip]) -> [(clipID: UUID, isRightEdge: Bool)] {
+        var blockers: [(clipID: UUID, isRightEdge: Bool)] = []
+        var seen = Set<UUID>()
+        let all = clips.map { changed[$0.id] ?? $0 }
+        for (_, group) in Dictionary(grouping: all, by: \.trackID) {
+            let sorted = group.sorted { $0.start < $1.start }
+            for (a, b) in zip(sorted, sorted.dropFirst()) where changed[a.id] != nil || changed[b.id] != nil {
+                guard a.end > b.start + 1e-6 else { continue }
+                if changed[a.id] == nil {
+                    if seen.insert(a.id).inserted { blockers.append((a.id, true)) }
+                } else if changed[b.id] == nil {
+                    if seen.insert(b.id).inserted { blockers.append((b.id, false)) }
+                } else {
+                    if seen.insert(a.id).inserted { blockers.append((a.id, true)) }
+                    if seen.insert(b.id).inserted { blockers.append((b.id, false)) }
+                }
+            }
+        }
+        return blockers
+    }
+
     // MARK: Transitions
 
     /// The clip ending where this one starts, on the same track.
@@ -1058,9 +1091,15 @@ extension Project {
 
     /// How transitions on either side of a clip change the way it's drawn.
     func transitionPlan(_ c: Clip) -> TransitionPlan {
+        guard c.kind != .audio else { return TransitionPlan() }
+        return transitionPlan(c, previous: previous(touching: c), next: next(touching: c))
+    }
+
+    /// O(1) variant when the caller already has clips sorted per track.
+    func transitionPlan(_ c: Clip, previous prev: Clip?, next nxt: Clip?) -> TransitionPlan {
         var plan = TransitionPlan()
         guard c.kind != .audio else { return plan }
-        if let a = previous(touching: c), let span = transitionSpan(from: a, into: c), let kind = c.transitionIn?.kind {
+        if let a = prev, let span = transitionSpan(from: a, into: c), let kind = c.transitionIn?.kind {
             if kind == .dipToBlack {
                 plan.reveal = TransitionEdge(start: c.start, end: span.end, kind: kind)
             } else {
@@ -1068,7 +1107,7 @@ extension Project {
                 if span.fromHead { plan.leadIn = c.start - span.start }
             }
         }
-        if let b = next(touching: c), let span = transitionSpan(from: c, into: b), let kind = b.transitionIn?.kind {
+        if let b = nxt, let span = transitionSpan(from: c, into: b), let kind = b.transitionIn?.kind {
             if kind == .dipToBlack {
                 plan.conceal = TransitionEdge(start: span.start, end: c.end, kind: kind)
             } else if !span.fromHead {
@@ -1160,6 +1199,8 @@ extension Project {
             clips[i].clampFades()
             let length = clips[i].duration
             clips[i].transform?.zoom?.fit(length: length)
+            clips[i].transform?.xMove?.fit(length: length)
+            clips[i].transform?.yMove?.fit(length: length)
         }
         // The caption track goes with the last captioned clip (deleted, or its captions taken off): it could
         // never show anything again. Undo brings both back.

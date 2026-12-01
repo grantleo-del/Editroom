@@ -3,17 +3,14 @@
   <channel>
     <title>Editroom</title>
     <item>
-      <title>Version 1.1.6</title>
-      <pubDate>Mon, 30 Nov 2026 02:26:33 +0000</pubDate>
-      <sparkle:version>20</sparkle:version>
-      <sparkle:shortVersionString>1.1.6</sparkle:shortVersionString>
+      <title>Version 1.2.2</title>
+      <pubDate>Tue, 01 Dec 2026 04:04:35 +0000</pubDate>
+      <sparkle:version>23</sparkle:version>
+      <sparkle:shortVersionString>1.2.2</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-      <link>https://github.com/robbietilton/Editroom/releases/tag/v1.1.6</link>
-      <changes><![CDATA[Voice Isolation: remove background noise from voices.
-Levels: new Midtones slider.
-File menu: simpler New and Close.
-Fixes: exports cut short, and clip volumes drifting.]]></changes>
-      <enclosure url="https://github.com/robbietilton/Editroom/releases/download/v1.1.6/Editroom.dmg" sparkle:edSignature="fl37VVKvZdBFNv7bfI6Lm6bgeVT7uzPJYwGPGO/m/KNYzUvYfDaLz26qAsTUSaGdLlWmt6uFXX+SXQAw+u1ZDw==" length="13292739" type="application/octet-stream"/>
+      <link>https://github.com/robbietilton/Editroom/releases/tag/v1.2.2</link>
+      <changes><![CDATA[Smoother, flicker-free keyframe handle dragging with instant viewer snap-back on release]]></changes>
+      <enclosure url="https://github.com/robbietilton/Editroom/releases/download/v1.2.2/Editroom.dmg" sparkle:edSignature="JkgnEAavxac8XDjXJlrv4u//igpIgueS48Sy6/lSib3DTPVB6y33vkZV3USgO8BxQzIvCxQui+EMYKpggT3FBg==" length="13607486" type="application/octet-stream"/>
     </item>
   </channel>
 </rss>
