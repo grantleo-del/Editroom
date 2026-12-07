@@ -567,6 +567,47 @@ enum SelfTest {
                        pass ? "OK" : "FAIL", "\(made)", "\(whole)", "\(inTime)", quieter, speechKept, Date().timeIntervalSince(started), length))
             ok = ok && pass
         }
+        // Add Captions with some picked clips captioned and some not: the menu offers Add, and adds the missing ones;
+        // once all have them it offers Remove.
+        if let video = project.assets.first(where: { $0.kind == .video && $0.hasAudio }) {
+            var p = Project()
+            p.assets = [video]
+            let a1 = p.audioTracks[0].id
+            var one = Clip(trackID: a1, kind: .audio, assetID: video.id, start: 0, duration: 1)
+            var two = Clip(trackID: a1, kind: .audio, assetID: video.id, start: 1, duration: 1)
+            let three = Clip(trackID: a1, kind: .audio, assetID: video.id, start: 2, duration: 1)
+            one.captioned = true; two.captioned = true
+            p.clips = [one, two, three]
+            let m = EditorModel()
+            m.load(p, url: nil)
+            m.selection = [one.id, two.id, three.id]
+            let offersAdd = m.captionsMenuTitle == "Add Captions"
+            m.captionsFromMenu()
+            let filled = m.project.clip(three.id)?.captioned == true && m.project.clip(one.id)?.captioned == true
+            let offersRemove = m.captionsMenuTitle == "Remove Captions"
+            let pass = offersAdd && filled && offersRemove
+            log("CAPTIONS MIXED \(pass ? "OK" : "FAIL") offersAdd=\(offersAdd) filled=\(filled) thenRemove=\(offersRemove)")
+            ok = ok && pass
+        }
+        // Locking a track lets go of its picked clips (the inspector can't change them then); a linked clip on another
+        // track stays picked, and unlocking doesn't pick anything again.
+        do {
+            var p = Project()
+            let v1 = p.videoTracks[0].id, a1 = p.audioTracks[0].id, link = UUID()
+            let v = Clip(trackID: v1, kind: .video, assetID: UUID(), start: 0, duration: 2, linkID: link)
+            let a = Clip(trackID: a1, kind: .audio, assetID: v.assetID, start: 0, duration: 2, linkID: link)
+            p.clips = [v, a]
+            let m = EditorModel()
+            m.load(p, url: nil)
+            m.selection = [v.id, a.id]
+            m.mutate { $0.updateTrack(v1) { $0.locked = true } }
+            let dropped = m.selection == [a.id]
+            m.undo()
+            let still = m.selection == [a.id]
+            let pass = dropped && still
+            log("LOCK DESELECTS \(pass ? "OK" : "FAIL") dropped=\(dropped) unlockKeeps=\(still)")
+            ok = ok && pass
+        }
         // Levels' midtones, as Photoshop's middle value: 2 lifts a mid grey (x^(1/2)), black and white stay; the middle
         // line sits where the input that comes out mid-grey is, and dragging it there gives the value back; projects
         // from before it read as 1.
@@ -3474,8 +3515,42 @@ enum SelfTest {
                 && longer.flatMap(\.words).count == 7
             p.setCaptionText(blocks[1], to: "we made it")
             let back = CaptionLayout.blocks(p, transcript: heard).last?.text == "we made it" && kept
-            let good = picksSound && phrases && placed && follows && fixed && drawn && removed && trackGoes && afresh && fewer && back
-            log("CAPTIONS \(good ? "OK" : "FAIL") sound=\(picksSound) phrases=\(phrases) \(texts) placed=\(placed) follows=\(follows) \(moved.map { String(format: "%.3f", $0.start) }) fixed=\(fixed) drawn=\(drawn) removed=\(removed) trackGoes=\(trackGoes) afresh=\(afresh) typing=\(fewer)/\(back)")
+            // Add Captions on what's picked. A recording that's the only clip in the cut, picked: captioned. With someone
+            // on camera too, picking everything means the talking and not the song, and picking the song means the song.
+            // Nothing picked and nobody talking is nothing, and a locked track is left alone.
+            var picks = false
+            do {
+                let song = MediaAsset(path: "/tmp/song.m4a", name: "Song", kind: .audio, duration: 60, width: 0, height: 0, fps: 0, hasAudio: true)
+                var q = Project()
+                q.assets = [video, song]
+                let music = Clip(trackID: q.audioTracks[0].id, kind: .audio, assetID: song.id, start: 0, duration: 8)
+                var tv = Clip(trackID: q.videoTracks[0].id, kind: .video, assetID: video.id, start: 8, duration: 3)
+                var ta = Clip(trackID: q.audioTracks[0].id, kind: .audio, assetID: video.id, start: 8, duration: 3)
+                tv.linkID = UUID()
+                ta.linkID = tv.linkID
+                // What Add Captions captions in this cut with these clips picked.
+                func captioned(_ cut: Project, picking: Set<UUID>) -> Set<UUID> {
+                    let m = EditorModel()
+                    m.load(cut, url: nil)
+                    m.selection = picking
+                    let n = m.addCaptions()
+                    let ids = Set(m.project.clips.filter { $0.captioned == true }.map(\.id))
+                    return n == ids.count && (m.project.captions != nil) == (n > 0) ? ids : [UUID()]
+                }
+                q.clips = [music]
+                let alone = captioned(q, picking: [music.id]) == [music.id]
+                let none = captioned(q, picking: []).isEmpty
+                var held = q
+                held.audioTracks[0].locked = true
+                let locked = captioned(held, picking: [music.id]).isEmpty
+                q.clips = [music, tv, ta]
+                let all = captioned(q, picking: [music.id, tv.id, ta.id]) == [ta.id] && captioned(q, picking: []) == [ta.id]
+                let one = captioned(q, picking: [music.id]) == [music.id]
+                picks = alone && none && locked && all && one
+                if !picks { log("CAPTIONS picks alone=\(alone) none=\(none) locked=\(locked) all=\(all) one=\(one)") }
+            }
+            let good = picksSound && phrases && placed && follows && fixed && drawn && removed && trackGoes && afresh && fewer && back && picks
+            log("CAPTIONS \(good ? "OK" : "FAIL") sound=\(picksSound) phrases=\(phrases) \(texts) placed=\(placed) follows=\(follows) \(moved.map { String(format: "%.3f", $0.start) }) fixed=\(fixed) drawn=\(drawn) removed=\(removed) trackGoes=\(trackGoes) afresh=\(afresh) typing=\(fewer)/\(back) picks=\(picks)")
             ok = ok && good
         }
         log(ok ? "SELFTEST OK" : "SELFTEST FAIL")

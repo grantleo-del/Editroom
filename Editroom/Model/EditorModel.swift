@@ -51,7 +51,18 @@ struct SavedDocument: Codable {
 @MainActor
 final class EditorModel: ObservableObject {
     @Published private(set) var project = Project() {
-        didSet { lastEdit = Date() }
+        didSet {
+            lastEdit = Date()
+            // A track locked (by its lock, undo or an AI app): its clips are let go of, so nothing on it can be changed
+            // from the inspector either. Clips on locked tracks can't be picked in the first place.
+            if !selection.isEmpty, project.videoTracks != oldValue.videoTracks || project.audioTracks != oldValue.audioTracks {
+                let locked = Set((project.videoTracks + project.audioTracks).filter(\.locked).map(\.id))
+                if !locked.isEmpty {
+                    let keep = selection.filter { id in project.clip(id).map { !locked.contains($0.trackID) } ?? true }
+                    if keep != selection { selection = keep }
+                }
+            }
+        }
     }
     @Published var selection: Set<UUID> = [] {
         didSet {
@@ -2346,9 +2357,11 @@ final class EditorModel: ObservableObject {
     @discardableResult
     func addCaptions(to ids: Set<UUID>? = nil) -> Int {
         let picked = ids ?? selection
-        // Everything picked (⌘A), or nothing: everyone talking, not the music.
+        // Everything picked (⌘A), or nothing: everyone talking, not the music. With nobody talking in the cut (a song
+        // or a recording on its own, say), picking everything means what was picked.
         let everything = picked.isEmpty || picked.isSuperset(of: Set(project.clips.map(\.id)))
-        let targets = project.unlocked(everything ? project.defaultCaptionTargets : project.captionTargets(picked))
+        let talking = project.defaultCaptionTargets
+        let targets = project.unlocked(everything && !talking.isEmpty ? talking : project.captionTargets(picked))
         guard !targets.isEmpty else { return 0 }
         for c in project.clips where targets.contains(c.id) {
             if let id = c.assetID, let url = media.soundURL(id) { Transcripts.shared.make(url, soon: true) }
@@ -2357,17 +2370,26 @@ final class EditorModel: ObservableObject {
         return targets.count
     }
 
-    /// Clip › Add Captions, or Remove Captions when the picked clips have them.
-    var captionsMenuTitle: String { !selection.isEmpty && hasCaptions(selection) ? "Remove Captions" : "Add Captions" }
+    /// Clip › Add Captions (and the clip's right-click menu), or Remove Captions once every picked clip has them: with
+    /// some captioned and some not, it adds the missing ones first.
+    var captionsMenuTitle: String { !selection.isEmpty && allCaptioned(selection) ? "Remove Captions" : "Add Captions" }
 
     func captionsFromMenu() {
-        if !selection.isEmpty, hasCaptions(selection) { return removeCaptions() }
-        guard addCaptions() == 0 else { return }
+        if !selection.isEmpty, allCaptioned(selection) { return removeCaptions() }
+        let before = Set(project.clips.filter { $0.captioned == true }.map(\.id))
+        guard addCaptions() == 0 else {
+            let added = Set(project.clips.filter { $0.captioned == true }.map(\.id)).subtracting(before)
+            return checkForSpeech(in: added, after: project)
+        }
+        // Nothing could be captioned: say why, rather than nothing happening.
+        let sound = project.captionTargets(selection)
         let alert = EditroomAlert()
         alert.messageText = "Nothing to caption"
         alert.informativeText = selection.isEmpty
             ? "Captions come from what's said in clips of people talking. Add some to the timeline, or pick a clip with sound."
-            : "The picked clips have no sound to caption."
+            : sound.isEmpty ? "The picked clips have no sound to caption."
+            : project.unlocked(sound).isEmpty ? "The picked clips are on locked tracks. Unlock them to add captions."
+            : "The picked clips have nothing said in them to caption."
         alert.runModal()
     }
 
@@ -2384,9 +2406,43 @@ final class EditorModel: ObservableObject {
     }
 
     /// Whether any of these clips (or what's linked to them) have captions.
-    func hasCaptions(_ ids: Set<UUID>) -> Bool {
+    /// Once the clips just captioned have been heard: if none of them has anything said in it (music, say), their
+    /// captions come off again, and why is said, rather than an empty caption track being left. When nothing else has
+    /// changed meanwhile it's as if Add Captions never happened (no undo step for it). If a transcript can't be made, or
+    /// some speech is found, the captions stay.
+    private func checkForSpeech(in ids: Set<UUID>, after: Project) {
+        let clips = project.clips.filter { ids.contains($0.id) }
+        guard !clips.isEmpty else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            for c in clips {
+                guard let id = c.assetID, let url = self.media.soundURL(id) else { return }
+                guard let heard = await Transcripts.shared.ready(url) else { return }
+                let lo = c.sourceStart, hi = c.sourceStart + c.sourceLength
+                if heard.words.contains(where: { $0.end > lo && $0.start < hi }) { return }
+            }
+            if self.project == after {
+                self.undo()
+                self.redoStack.removeAll()
+                self.redoKnown.removeAll()
+            } else {
+                self.mutate { $0.removeCaptions(ids) }
+            }
+            // (Not while the self-test runs, which would wait on it.)
+            guard !CommandLine.arguments.contains("--selftest") else { return }
+            let name = clips.count == 1 ? clips[0].assetID.flatMap { self.project.asset($0)?.name } : nil
+            let alert = EditroomAlert()
+            alert.messageText = "No speech found"
+            alert.informativeText = (name.map { "Nothing is said in \($0)" } ?? "Nothing is said in the picked clips")
+                + ". Captions come from what's said, and this seems to be only music or other sound."
+            alert.runModal()
+        }
+    }
+
+    /// Every picked clip with sound has captions.
+    func allCaptioned(_ ids: Set<UUID>) -> Bool {
         let targets = project.captionTargets(ids)
-        return project.clips.contains { targets.contains($0.id) && $0.captioned == true }
+        return !targets.isEmpty && !project.clips.contains { targets.contains($0.id) && $0.captioned != true }
     }
 
     /// Picks captions on the caption track (clips are let go).
