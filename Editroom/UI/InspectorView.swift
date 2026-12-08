@@ -134,15 +134,57 @@ struct InspectorView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            InspectorSection("Style") {
+            let done: (Bool) -> Void = { if !$0 { model.commitLive() } }
+            // Reset puts the look back as captions first had it; the shadow and the place have their own Reset.
+            let plainStyle: CaptionStyle = {
+                var d = CaptionStyle()
+                d.shadow = track.style.shadow; d.x = track.style.x; d.y = track.style.y
+                return d
+            }()
+            InspectorSection("Style", menu: SectionMenu(reset: track.style == plainStyle ? nil : {
+                model.setCaptionStyle { $0 = plainStyle }
+            }, resettable: true)) {
+                titleRow("Font", icon: "textformat") {
+                    FontPicker(selection: track.style.fontName ?? "") { family in
+                        model.setCaptionStyle { $0.fontName = family.isEmpty ? nil : family }
+                    }
+                    .frame(width: 150)
+                }
+                titleRow("Weight", icon: "bold") {
+                    Segments(options: ["Regular", "Bold"], selected: track.style.isBold ? 1 : 0) { i in
+                        model.setCaptionStyle { $0.bold = i == 1 ? nil : false }
+                    }
+                    .frame(width: 150)
+                }
                 ParamRow(icon: .symbol("textformat.size"), label: "Size", value: track.style.size, range: CaptionStyle.sizeRange,
+                         logarithmic: true,
                          format: { "\(Int($0.rounded()))" },
-                         onEditing: { if !$0 { model.commitLive() } },
+                         onEditing: done,
                          onChange: { v in model.setCaptionStyle(live: true) { $0.size = v.rounded() } })
-                ParamRow(icon: .symbol("arrow.up.and.down"), label: "Position", value: track.style.y * 100, range: 10...95,
-                         format: { "\(Int($0.rounded()))%" },
-                         onEditing: { if !$0 { model.commitLive() } },
-                         onChange: { v in model.setCaptionStyle(live: true) { $0.y = (v / 100 * 1000).rounded() / 1000 } })
+                ParamRow(icon: .symbol("arrow.left.and.right.text.vertical"), label: "Tracking", value: track.style.tracking ?? 0,
+                         range: CaptionStyle.trackingRange, step: 0.5,
+                         format: { v in
+                             let r = (v * 10).rounded() / 10
+                             return r == r.rounded() ? "\(Int(r))%" : String(format: "%.1f%%", r)
+                         },
+                         onEditing: done,
+                         onChange: { v in
+                             let r = (v * 10).rounded() / 10
+                             model.setCaptionStyle(live: true) { $0.tracking = r == 0 ? nil : r }
+                         })
+                titleRow("Align", icon: "text.aligncenter") {
+                    Segments(options: ["Left", "Center", "Right"], selected: CaptionAlign.allCases.firstIndex(of: track.style.alignment) ?? 1) { i in
+                        model.setCaptionStyle { $0.align = i == 1 ? nil : CaptionAlign.allCases[i] }
+                    }
+                    .frame(width: 150)
+                }
+                titleRow("Words", icon: "text.word.spacing") {
+                    Segments(options: ["Together", "As said"], selected: track.style.reveals ? 1 : 0) { i in
+                        model.setCaptionStyle { $0.reveal = i == 1 ? true : nil }
+                    }
+                    .frame(width: 150)
+                }
+                .help("Show each caption whole, or each word as it's said")
                 captionColorRow("Text", icon: "textformat", on: nil, color: track.style.textColor) { s, c in s.textColor = c }
                 captionColorRow("Word highlight", icon: "highlighter", on: track.style.highlight, color: track.style.highlightColor,
                                 toggle: { $0.highlight.toggle() }) { s, c in s.highlightColor = c }
@@ -158,6 +200,49 @@ struct InspectorView: View {
                         .font(.system(size: 10.5))
                         .foregroundStyle(Theme.textDim)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            captionShadowSection(track.style, done: done)
+            captionTransformSection(track.style, done: done)
+        }
+    }
+
+    /// Where the captions sit, in pixels from where they start (low in the frame, at the margin when aligned left or
+    /// right), as a title's Transform. Dragging them in the viewer does the same.
+    @ViewBuilder private func captionTransformSection(_ style: CaptionStyle, done: @escaping (Bool) -> Void) -> some View {
+        let w = Double(model.project.width), h = Double(model.project.height)
+        let restX = CaptionStyle.restingAcross(style.alignment), restY = CaptionStyle().y
+        let moved = style.x != nil || abs(style.y - restY) > 1e-6
+        InspectorSection("Transform", menu: SectionMenu(reset: moved ? { model.setCaptionStyle { $0.x = nil; $0.y = restY } } : nil,
+                                                        resettable: true),
+                         collapsedByDefault: true, marked: moved) {
+            ParamRow(icon: .symbol("arrow.left.and.right"), label: "X", value: (style.across - restX) * w, range: -restX * w...(1 - restX) * w,
+                     format: { "\(Int($0.rounded()))" }, onEditing: done,
+                     onChange: { v in model.setCaptionStyle(live: true) { $0.x = v.rounded() == 0 ? nil : restX + v.rounded() / w } })
+            ParamRow(icon: .symbol("arrow.up.and.down"), label: "Y", value: (style.y - restY) * h, range: (0.1 - restY) * h...(0.95 - restY) * h,
+                     format: { "\(Int($0.rounded()))" }, onEditing: done,
+                     onChange: { v in model.setCaptionStyle(live: true) { $0.y = restY + v.rounded() / h } })
+        }
+    }
+
+    /// The captions' drop shadow, as a title's: on or off with its eye. Folded until it's used.
+    @ViewBuilder private func captionShadowSection(_ style: CaptionStyle, done: @escaping (Bool) -> Void) -> some View {
+        let sh = style.shadow ?? TextShadow(on: false)
+        InspectorSection("Shadow", menu: SectionMenu(reset: style.shadow == nil ? nil : { model.setCaptionStyle { $0.shadow = nil } }, resettable: true),
+                         collapsedByDefault: true, marked: style.showsShadow,
+                         accessory: AnyView(CaptionEye(on: sh.on) {
+                             model.setCaptionStyle { s in
+                                 var v = s.shadow ?? TextShadow(on: false)
+                                 v.on.toggle()
+                                 s.shadow = v
+                             }
+                         })) {
+            shadowRows(sh, done: done) { body in
+                model.setCaptionStyle(live: true) { s in
+                    var v = s.shadow ?? TextShadow()
+                    v.on = true
+                    body(&v)
+                    s.shadow = v
                 }
             }
         }
@@ -362,6 +447,7 @@ struct InspectorView: View {
         // Added effects, then the button to add another: one clip (a video, photo or solid) at a time.
         if !visual.isEmpty, visual.allSatisfy(\.isTransformable) { effectSections(visual) }
         if !audio.isEmpty { voiceIsolationSection(audio) }
+        if !audio.isEmpty { equalizerSection(audio) }
     }
 
     /// Voice Isolation on the picked sound clips that have it: Amount, how much of everything but the voice is taken out
@@ -383,6 +469,42 @@ struct InspectorView: View {
                          format: { "\(Int($0.rounded()))%" }, onEditing: done,
                          onChange: { v in liveEffect(ids) { $0.voiceIsolation?.amount = v.rounded() } })
                     .opacity(e.on ? 1 : 0.5)
+            }
+        }
+    }
+
+    /// The equalizer on the picked sound clips that have it: a preset, or Bass, Mid and Treble.
+    @ViewBuilder private func equalizerSection(_ clips: [Clip]) -> some View {
+        let done: (Bool) -> Void = { if !$0 { model.commitLive() } }
+        if let c = clips.first(where: { $0.eq != nil }), let e = c.eq {
+            let have = clips.filter { $0.eq != nil }
+            let ids = Set(have.map(\.id))
+            let flat = e.bass == 0 && e.mid == 0 && e.treble == 0 && !e.cutRumble
+            InspectorSection("Equalizer", menu: sectionMenu("Equalizer", source: have.count == 1 ? c : nil, targets: have, apply: { $0.eq = $1.eq },
+                                                            resettable: true, reset: flat ? nil : { effect(ids) { $0.eq = Equalizer() } },
+                                                            remove: { effect(ids) { $0.eq = nil } }),
+                             accessory: AnyView(CaptionEye(on: e.on) { effect(ids) { $0.eq?.on.toggle() } })) {
+                Group {
+                    MenuField(label: e.preset?.title ?? (flat ? "Flat" : "Custom")) {
+                        Button("Flat") { effect(ids) { $0.eq = Equalizer() } }
+                        Divider()
+                        ForEach(Equalizer.Preset.allCases, id: \.self) { preset in
+                            Button(preset.title) { effect(ids) { $0.eq = preset.equalizer } }.help(preset.about)
+                        }
+                    }
+                    ForEach([("Bass", "speaker.wave.1", \Equalizer.bass), ("Mid", "speaker.wave.2", \Equalizer.mid),
+                             ("Treble", "speaker.wave.3", \Equalizer.treble)], id: \.0) { label, icon, key in
+                        ParamRow(icon: .symbol(icon), label: label, value: e[keyPath: key], range: Equalizer.dbRange, step: 0.5,
+                                 format: { v in v == 0 ? "0 dB" : String(format: "%+.1f dB", v) }, onEditing: done,
+                                 onChange: { v in liveEffect(ids) { $0.eq?[keyPath: key] = (v * 2).rounded() / 2 } })
+                    }
+                    titleRow("Low cut", icon: "waveform.path.badge.minus") {
+                        Segments(options: ["Off", "On"], selected: e.cutRumble ? 1 : 0) { i in effect(ids) { $0.eq?.cutRumble = i == 1 } }
+                            .frame(width: 150)
+                    }
+                    .help("Takes out low hum, wind and traffic rumble")
+                }
+                .opacity(e.on ? 1 : 0.5)
             }
         }
     }
@@ -667,6 +789,7 @@ struct InspectorView: View {
             mask: shown("Mask", add(targets, lacking: { $0.mask == nil }) { $0.mask = ClipMask() }),
             greenScreen: shown("Green Screen", add(footage, lacking: { $0.greenScreen == nil }) { $0.greenScreen = ChromaKey() }),
             voiceIsolation: shown("Voice Isolation", add(voices, lacking: { $0.voiceIsolation == nil }) { $0.voiceIsolation = VoiceIsolation() }),
+            equalizer: shown("Equalizer", add(voices, lacking: { $0.eq == nil }) { $0.eq = Equalizer() }),
             pastes: [paste("Paste Grade", copiedGrade, footage, lacking: { $0.grade == nil && $0.hueSaturation == nil && $0.levels == nil }) { c, v in
                          c.grade = v.color; c.hueSaturation = v.hueSaturation; c.levels = v.levels },
                      paste("Paste Hue/Saturation", model.sectionCopies["Hue/Saturation"]?.hueSaturation, footage,
@@ -676,7 +799,8 @@ struct InspectorView: View {
                      paste("Paste Green Screen", model.sectionCopies["Green Screen"]?.greenScreen, footage,
                            lacking: { $0.greenScreen == nil }) { c, v in c.greenScreen = v },
                      paste("Paste Voice Isolation", model.sectionCopies["Voice Isolation"]?.voiceIsolation, voices,
-                           lacking: { $0.voiceIsolation == nil }) { c, v in c.voiceIsolation = v }].compactMap { $0 })
+                           lacking: { $0.voiceIsolation == nil }) { c, v in c.voiceIsolation = v },
+                     paste("Paste Equalizer", model.sectionCopies["Equalizer"]?.eq, voices, lacking: { $0.eq == nil }) { c, v in c.eq = v }].compactMap { $0 })
     }
 
     /// The ramp button: on, a starter ramp (100%, easing into the speed in the middle of the clip,
@@ -1242,24 +1366,30 @@ struct InspectorView: View {
                                  }
                              }
                          })) {
-            Group {
-                titleColorRow("Color", icon: "paintpalette", color: sh.color, dim: !sh.on) { col in set { $0.color = col } }
-                ParamRow(icon: .symbol("circle.lefthalf.filled"), label: "Opacity", value: sh.opacity * 100, range: 0...100,
-                         format: { "\(Int($0.rounded()))%" }, onEditing: done,
-                         onChange: { v in set { $0.opacity = v.rounded() / 100 } })
-                ParamRow(icon: .symbol("aqi.medium"), label: "Blur", value: sh.blur, range: 0...60,
-                         format: { "\(Int($0.rounded()))" }, onEditing: done,
-                         onChange: { v in set { $0.blur = v.rounded() } })
-                ParamRow(icon: .symbol("arrow.down"), label: "Distance", value: sh.distance, range: 0...60,
-                         format: { "\(Int($0.rounded()))" }, onEditing: done,
-                         onChange: { v in set { $0.distance = v.rounded() } })
-                ParamRow(icon: .symbol("angle"), label: "Angle", value: sh.angle ?? 180, range: 0...360,
-                         format: { "\(Int($0.rounded()))°" }, onEditing: done,
-                         onChange: { v in set { $0.angle = v.rounded() == 180 ? nil : v.rounded() } })
-                    .help("Which way the shadow falls: 0° up, 90° right, 180° down")
-            }
-            .opacity(sh.on ? 1 : 0.5)
+            shadowRows(sh, done: done, set: set)
         }
+    }
+
+    /// A drop shadow's rows, for a title or the captions: its colour, how strong, how soft, how far and which way.
+    private func shadowRows(_ sh: TextShadow, done: @escaping (Bool) -> Void,
+                            set: @escaping (@escaping (inout TextShadow) -> Void) -> Void) -> some View {
+        Group {
+            titleColorRow("Color", icon: "paintpalette", color: sh.color, dim: !sh.on) { col in set { $0.color = col } }
+            ParamRow(icon: .symbol("circle.lefthalf.filled"), label: "Opacity", value: sh.opacity * 100, range: 0...100,
+                     format: { "\(Int($0.rounded()))%" }, onEditing: done,
+                     onChange: { v in set { $0.opacity = v.rounded() / 100 } })
+            ParamRow(icon: .symbol("aqi.medium"), label: "Blur", value: sh.blur, range: 0...60,
+                     format: { "\(Int($0.rounded()))" }, onEditing: done,
+                     onChange: { v in set { $0.blur = v.rounded() } })
+            ParamRow(icon: .symbol("arrow.down"), label: "Distance", value: sh.distance, range: 0...60,
+                     format: { "\(Int($0.rounded()))" }, onEditing: done,
+                     onChange: { v in set { $0.distance = v.rounded() } })
+            ParamRow(icon: .symbol("angle"), label: "Angle", value: sh.angle ?? 180, range: 0...360,
+                     format: { "\(Int($0.rounded()))°" }, onEditing: done,
+                     onChange: { v in set { $0.angle = v.rounded() == 180 ? nil : v.rounded() } })
+                .help("Which way the shadow falls: 0° up, 90° right, 180° down")
+        }
+        .opacity(sh.on ? 1 : 0.5)
     }
 
     /// A row in a title's sections: icon, name, then its control on the right.
@@ -2047,12 +2177,13 @@ private struct AddEffectButton: View {
     let greenScreen: (() -> Void)?
     /// For sound: grading, masking and sound each in a group of their own.
     var voiceIsolation: (() -> Void)? = nil
+    var equalizer: (() -> Void)? = nil
     /// Effects copied from another clip, to paste onto this one.
     var pastes: [(String, () -> Void)] = []
     @State private var hovering = false
 
     var body: some View {
-        if grade != nil || hueSaturation != nil || levels != nil || mask != nil || greenScreen != nil || voiceIsolation != nil || !pastes.isEmpty {
+        if grade != nil || hueSaturation != nil || levels != nil || mask != nil || greenScreen != nil || voiceIsolation != nil || equalizer != nil || !pastes.isEmpty {
             Menu {
                 if let grade { Button("Color", action: grade) }
                 if let hueSaturation { Button("Hue/Saturation", action: hueSaturation) }
@@ -2061,9 +2192,10 @@ private struct AddEffectButton: View {
                 if (grade != nil || hueSaturation != nil || levels != nil) && (mask != nil || greenScreen != nil) { Divider() }
                 if let mask { Button("Mask", action: mask) }
                 if let greenScreen { Button("Green Screen", action: greenScreen) }
-                if let voiceIsolation {
+                if voiceIsolation != nil || equalizer != nil {
                     if grade != nil || hueSaturation != nil || levels != nil || mask != nil || greenScreen != nil { Divider() }
-                    Button("Voice Isolation", action: voiceIsolation)
+                    if let voiceIsolation { Button("Voice Isolation", action: voiceIsolation) }
+                    if let equalizer { Button("Equalizer", action: equalizer) }
                 }
                 if !pastes.isEmpty {
                     Divider()
