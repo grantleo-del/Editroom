@@ -164,7 +164,7 @@ final class MagicAgent: ObservableObject {
             ].map { ModelOption(id: $0.0, name: $0.1, blurb: $0.2, efforts: efforts) }
         case .chatgpt:
             // Just these, in this order. Names and efforts come from Codex's own list when it has them.
-            let picks = [("gpt-6.2-sol", "GPT-6.2-Sol"), ("gpt-6.2-astra", "GPT-6.2-Astra"),
+            let picks = [("gpt-6.2-sol", "GPT-6.2-Sol"), ("gpt-6.3-astra", "GPT-6.3-Astra"),
                          ("gpt-6.1-terra", "GPT-6.1-Terra"), ("gpt-6-luna", "GPT-6-Luna")]
             let file = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/models_cache.json")
             var known: [String: [String: Any]] = [:]
@@ -176,8 +176,10 @@ final class MagicAgent: ObservableObject {
                 let m = known[slug]
                 // Not listed by Codex on this Mac: this plan doesn't offer it.
                 if !known.isEmpty, m == nil { return nil }
-                // Not "ultra": it hands parts of the job to more agents, which costs much more.
-                let efforts = (m?["supported_reasoning_levels"] as? [[String: Any]])?.compactMap { $0["effort"] as? String }.filter { $0 != "ultra" }
+                // Not "ultra" (it hands parts of the job to more agents, which costs much more) or "persistent" (a
+                // long-running mode, not how hard it thinks).
+                let efforts = (m?["supported_reasoning_levels"] as? [[String: Any]])?.compactMap { $0["effort"] as? String }
+                    .filter { $0 != "ultra" && $0 != "persistent" }
                 return ModelOption(id: slug, name: name, efforts: efforts ?? ["low", "medium", "high", "xhigh"],
                                    defaultEffort: m?["default_reasoning_level"] as? String ?? "medium")
             }
