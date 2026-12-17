@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/icon.png" width="128" alt="Editroom icon"></p>
+<p align="left"><img src="docs/readme-icon.png" width="108" alt="Editroom icon"></p>
 
 # Editroom
 
