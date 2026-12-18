@@ -280,8 +280,12 @@ struct EditroomApp: App {
                     .disabled(!model.canDuplicate)
                 Button("Freeze Frame") { model.freezeFrame() }.keyboardShortcut(keys.menu(.freezeFrame))
                     .disabled(!model.canFreezeFrame)
-                Button("Reverse") { model.reverseSelection() }.keyboardShortcut(keys.menu(.reverse))
-                    .disabled(!model.canReverse)
+                Group {
+                    Button("Reverse") { model.reverseSelection() }.keyboardShortcut(keys.menu(.reverse))
+                        .disabled(!model.canReverse)
+                    Button("Reverse as Group") { model.reverseSelection(asGroup: true) }
+                        .disabled(!model.canReverseAsGroup)
+                }
                 Divider()
                 Button("Copy Properties") { model.copyProperties() }
                     .keyboardShortcut(keys.menu(.copyProperties))

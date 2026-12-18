@@ -84,7 +84,7 @@ final class TimelineCanvas: NSView {
 
     private enum Drag {
         case none
-        case scrub
+        case scrub(moved: Bool)
         case pendingMove(grabbed: Clip, point: CGPoint, time: Double)
         case move(grabbed: Clip, time: Double, originals: [Clip])
         case trim(grabbed: Clip, left: Bool, time: Double, originals: [Clip])
@@ -129,7 +129,7 @@ final class TimelineCanvas: NSView {
     private var autoscrollTimer: Timer?
     private var autoscrollVelocity: CGFloat = 0
     /// Last scrub-cache frame pushed while trimming, so sub-frame mouse moves don't re-decode the same still.
-    private var lastTrimPreview: (asset: UUID, index: Int)?
+    private var lastTrimPreview: (asset: UUID, time: Double)?
     /// Clips currently blocking a sticky trim from moving further (value: true = right edge hit, false = left edge hit).
     private var trimBlockers: [UUID: Bool] = [:]
 
@@ -535,7 +535,6 @@ final class TimelineCanvas: NSView {
         model.mediaSelection = []
         model.folderSelection = []
         model.incomingSelection = []
-        model.skim(to: nil)
         window?.makeFirstResponder(self)
         let p = convert(event.locationInWindow, from: nil)
         lastDragPoint = p
@@ -546,17 +545,22 @@ final class TimelineCanvas: NSView {
             // under it can still be clicked by its name.
             let onPlayhead = abs(p.x - x(model.playhead)) <= 6
             if !onPlayhead, let id = markerHit(at: p) {
+                model.skim(to: nil)
                 drag = .marker(id: id, startX: p.x, moved: false)
                 return
             }
             if !onPlayhead, let isIn = rangeEdgeHit(at: p) {
+                model.skim(to: nil)
                 drag = .rangeEdge(isIn: isIn)
                 return
             }
-            drag = .scrub
-            scrub(to: p)
+            // Don't seek back to the old playhead between a skim and a ruler click.
+            drag = .scrub(moved: false)
+            scrub(to: p, exact: true)
+            updateSkimLine()
             return
         }
+        model.skim(to: nil)
 
         // The caption track: pick captions (⇧ adds); a double-click goes to one to retype it.
         if inCaptionRow(p) {
@@ -762,6 +766,8 @@ final class TimelineCanvas: NSView {
             model.engine.endStill()
         }
         switch finished {
+        case .scrub(moved: true):
+            scrub(to: convert(event.locationInWindow, from: nil), exact: true)
         case .move where duplicating:
             // ⌥-drag: the clips stay where they were and copies land where they were dropped.
             let moved = Array(overrides.values)
@@ -806,13 +812,19 @@ final class TimelineCanvas: NSView {
         updateHover(at: convert(event.locationInWindow, from: nil))
     }
 
-    private func scrub(to p: CGPoint) {
+    private func scrub(to p: CGPoint, exact: Bool = false) {
         var t = max(0, time(atX: p.x))
         if let s = snap([t], to: model.project.snapTargets(excluding: []), pixels: 6) { t += s.delta }
-        model.scrub(to: t)
-        model.scrubSound(at: model.playhead)
+        if exact {
+            model.seek(to: t)
+        } else {
+            guard model.project.snapFrame(t) != model.playhead else { return }
+            drag = .scrub(moved: true)
+            model.scrub(to: t)
+        }
+        if model.playhead != scrubReadout { model.scrubSound(at: model.playhead) }
         scrubReadout = model.playhead
-        needsDisplay = true
+        setNeedsDisplay(CGRect(x: 0, y: 0, width: bounds.width, height: TimelineLayout.ruler))
     }
 
     private func updateMove(grabbed: Clip, startTime: Double, originals: [Clip], p: CGPoint) {
@@ -979,10 +991,10 @@ final class TimelineCanvas: NSView {
         // From the made-ahead frames (as sharp as the viewer's picture), drawn on the GPU straight into
         // the viewer like scrubbing, so it keeps up with the drag; the overlay just says the time. Without
         // them, frames are decoded one after another and shown as they come.
-        if let idx = model.media.scrubCache.frameIndex(id, at: shown), let rt = model.media.runtimes[id] {
-            if lastTrimPreview?.asset != id || lastTrimPreview?.index != idx {
-                lastTrimPreview = (id, idx)
-                if let still = model.media.scrubCache.image(id, at: shown) {
+        if let timestamp = model.media.scrubCache.frameTime(id, at: shown, backwards: c.playsBackwards), let rt = model.media.runtimes[id] {
+            if lastTrimPreview?.asset != id || lastTrimPreview?.time != timestamp {
+                lastTrimPreview = (id, timestamp)
+                if let still = model.media.scrubCache.image(id, at: shown, backwards: c.playsBackwards) {
                     model.engine.showStill(still, orientation: rt.orientation, time: shown)
                 }
             }
@@ -1178,7 +1190,12 @@ final class TimelineCanvas: NSView {
             menu.addItem(ActionItem("Reveal in Media", enabled: h.clip.assetID.flatMap { model.project.asset($0) } != nil) { model.revealInMedia(h.clip.id) })
             if h.clip.kind.usesSource {
                 menu.addItem(ActionItem("Freeze Frame at Playhead", enabled: h.clip.kind == .video && !h.clip.isFreeze && t >= h.clip.start && t < h.clip.end) { model.freezeFrame() })
-                menu.addItem(ActionItem(!h.clip.isReversed ? "Reverse" : "Play Forwards", enabled: !h.clip.isFreeze) { model.reverseSelection() })
+            }
+            if h.clip.kind.usesSource || model.canReverse {
+                menu.addItem(ActionItem(model.reverseTitle, enabled: model.canReverse) { model.reverseSelection() })
+            }
+            if model.selection.count > 1 {
+                menu.addItem(ActionItem("Reverse as Group", enabled: model.canReverseAsGroup) { model.reverseSelection(asGroup: true) })
             }
             if h.clip.playsSource {
                 let speed = NSMenuItem(title: "Speed", action: nil, keyEquivalent: "")
@@ -1424,6 +1441,13 @@ final class TimelineCanvas: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        // Only the time tag moves during a scrub. Avoid redrawing every thumbnail
+        // and waveform on each mouse event.
+        if dirtyRect.maxY <= TimelineLayout.ruler, case .scrub = drag {
+            drawRuler(ctx, project: model.project)
+            drawReadout(ctx, project: model.project)
+            return
+        }
         defer { regradeLater() }
         let project = model.project
         layout = TimelineLayout(project: project, rowHeight: view.rowHeight)
@@ -1636,6 +1660,10 @@ final class TimelineCanvas: NSView {
             text.draw(at: CGPoint(x: r.minX + 7, y: r.minY + 3))
         }
 
+        drawReadout(ctx, project: project)
+    }
+
+    private func drawReadout(_ ctx: CGContext, project: Project) {
         // The playhead's time beside its flag while it's being dragged.
         if let t = scrubReadout ?? (model.showPlayheadTime ? model.playhead : nil) {
             let text = NSAttributedString(string: Timecode.string(t, fps: project.fps), attributes: Self.readoutAttrs)
