@@ -423,6 +423,48 @@ enum SelfTest {
         return writer.status == .completed
     }
 
+    /// #68: saved 29.97 cuts could select the incoming clip a tick before its track
+    /// started. Check the exported picture, including a real one-frame gap and audio
+    /// that ends on the same edit as the last video clip.
+    private static func checkFractionalCuts(_ out: URL, media: MediaStore, audio: MediaAsset) async -> Bool {
+        let dark = out.appendingPathComponent("cut-dark.mov"), light = out.appendingPathComponent("cut-light.mov")
+        guard await makeTestClip(dark, hlg: false, value: { _ in 0.12 }),
+              await makeTestClip(light, hlg: false, value: { _ in 0.85 }),
+              let a = await media.importFile(dark), let b = await media.importFile(light) else { return false }
+        var p = Project()
+        p.width = 320; p.height = 180; p.fps = 29.97
+        p.assets = [a, b, audio]
+        let v = p.videoTracks[0].id
+        p.clips = [
+            Clip(trackID: v, kind: .video, assetID: a.id, start: 271 / p.fps, duration: 4 / p.fps),
+            Clip(trackID: v, kind: .video, assetID: b.id, start: 275 / p.fps, duration: 4 / p.fps, sourceStart: 0.2),
+            Clip(trackID: v, kind: .video, assetID: a.id, start: 280 / p.fps, duration: 1 / p.fps),
+            Clip(trackID: p.audioTracks[0].id, kind: .audio, assetID: audio.id, start: 271 / p.fps, duration: 10 / p.fps)
+        ]
+        let url = out.appendingPathComponent("fractional-cuts.mp4")
+        guard let data = try? JSONEncoder().encode(SavedDocument(project: p)),
+              let saved = try? JSONDecoder().decode(SavedDocument.self, from: data),
+              await export(saved.project, media, ExportSettings(), to: url) else { return false }
+        let asset = AVURLAsset(url: url)
+        guard let track = try? await asset.loadTracks(withMediaType: .video).first,
+              let reader = try? AVAssetReader(asset: asset) else { return false }
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange])
+        reader.add(output)
+        guard reader.startReading() else { return false }
+        var luma: [Int] = []
+        while let sample = output.copyNextSampleBuffer(), let image = sample.imageBuffer {
+            CVPixelBufferLockBaseAddress(image, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+            guard let plane = CVPixelBufferGetBaseAddressOfPlane(image, 0) else { return false }
+            let row = CVPixelBufferGetHeightOfPlane(image, 0) / 2, col = CVPixelBufferGetWidthOfPlane(image, 0) / 2
+            luma.append(Int(plane.load(fromByteOffset: row * CVPixelBufferGetBytesPerRowOfPlane(image, 0) + col, as: UInt8.self)))
+        }
+        return reader.status == .completed && luma.count == 281 && luma[274] > 32
+            && luma[275...278].allSatisfy { $0 > luma[274] + 40 }
+            && luma[279] < 32 && abs(luma[280] - luma[274]) < 8
+    }
+
     /// A screen recording holds a picture across a long pause and a cache page boundary.
     /// At a cut, forward and reverse playback select opposite sides of the boundary.
     private static func checkScrubTiming(_ out: URL) async -> Bool {
@@ -4107,6 +4149,9 @@ enum SelfTest {
             ok = ok && good
         }
         ok = captionStyle() && ok
+        let cutsOK = await checkFractionalCuts(outDir, media: media, audio: video)
+        log("FRACTIONAL CUTS \(cutsOK ? "OK" : "FAIL")")
+        ok = cutsOK && ok
         let scrubOK = await checkScrubTiming(outDir)
         log("SCRUB TIMING \(scrubOK ? "OK" : "FAIL")")
         ok = scrubOK && ok

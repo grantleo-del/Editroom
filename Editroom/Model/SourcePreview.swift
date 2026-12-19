@@ -15,6 +15,7 @@ final class SourcePreviewState: ObservableObject {
     }
 
     @Published private(set) var current: Current?
+    private(set) var waitingForTimelineFrame = false
 
     private struct Request {
         let sequence: Int
@@ -135,6 +136,7 @@ final class SourcePreviewState: ObservableObject {
     }
 
     private func endFetch() {
+        waitingForTimelineFrame = false
         readers = [nil, nil]
         latest = nil
         pending = nil
@@ -152,6 +154,14 @@ final class SourcePreviewState: ObservableObject {
     func show(_ asset: MediaAsset, at time: Double, image: CGImage) {
         endFetch()
         current = Current(asset: asset, time: time, image: image)
+    }
+
+    /// A file-decoded trim covers the player with an image. Cancel pending reads
+    /// immediately, but don't uncover an old picture while playback catches up.
+    func endTrim(playing: Bool) {
+        guard playing, current?.note != nil, current?.image != nil else { return clear() }
+        endFetch()
+        waitingForTimelineFrame = true
     }
 
     func clear() {

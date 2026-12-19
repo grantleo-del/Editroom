@@ -125,6 +125,8 @@ final class TimelineCanvas: NSView {
     private var moveTrackDelta = 0
     private var dropInfo: (video: UUID, audio: UUID, start: Double)?
     private var cursor = NSCursor.arrow
+    private weak var cursorHost: NSView?
+    private var cursorArea: NSTrackingArea?
     private var lastDragPoint = CGPoint.zero
     private var autoscrollTimer: Timer?
     private var autoscrollVelocity: CGFloat = 0
@@ -165,6 +167,9 @@ final class TimelineCanvas: NSView {
         playheadView.layerContentsRedrawPolicy = .onSetNeedsDisplay
         addSubview(playheadView)
         registerForDraggedTypes([.fileURL, .string])
+        addTrackingArea(NSTrackingArea(rect: .zero,
+                                       options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                       owner: self))
 
         model.objectWillChange.sink { [weak self] _ in self?.needsDisplay = true }.store(in: &bag)
         model.$editingMarker.receive(on: DispatchQueue.main).sink { [weak self] id in self?.showMarkerPanel(id) }.store(in: &bag)
@@ -231,6 +236,7 @@ final class TimelineCanvas: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        updateCursorArea()
         // Keep keyboard focus on the timeline rather than the first text field SwiftUI finds (the Media search):
         // the window starts on the timeline, so the search never flashes into focus as Editroom opens.
         if let window {
@@ -247,10 +253,23 @@ final class TimelineCanvas: NSView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        trackingAreas.forEach(removeTrackingArea)
-        addTrackingArea(NSTrackingArea(rect: .zero,
-                                       options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect, .cursorUpdate],
-                                       owner: self))
+        updateCursorArea()
+    }
+
+    // During playback AppKit refreshes the cursor through a window-wide SwiftUI overlay
+    // that sits above the canvas. Register just the canvas's visible area on their common
+    // host so those refreshes reach cursorUpdate as well as ordinary mouse movement.
+    private func updateCursorArea() {
+        let host = window?.contentView
+        let rect = convert(visibleRect, to: host)
+        guard host !== cursorHost || rect != cursorArea?.rect else { return }
+        if let cursorArea { cursorHost?.removeTrackingArea(cursorArea) }
+        cursorArea = nil
+        cursorHost = host
+        guard let host, !rect.isEmpty else { return }
+        let area = NSTrackingArea(rect: rect, options: [.cursorUpdate, .activeInKeyWindow], owner: self)
+        host.addTrackingArea(area)
+        cursorArea = area
     }
 
     // MARK: Geometry
@@ -307,8 +326,10 @@ final class TimelineCanvas: NSView {
         }
         var px = x(model.playhead)
         if model.isPlaying, px > bounds.width - 28 || px < 0 {
+            let previousScrollX = view.scrollX
             model.setView(scrollX: CGFloat(model.playhead) * pps - 48)
             px = x(model.playhead)
+            if view.scrollX != previousScrollX { refreshHoverAfterScroll() }
         }
         let origin = CGPoint(x: ((px - PlayheadView.width / 2) * 2).rounded() / 2, y: 0)
         let hidden = px < -PlayheadView.width || px > bounds.width + PlayheadView.width
@@ -451,6 +472,15 @@ final class TimelineCanvas: NSView {
     /// or level cursors, no skimming).
     private var magicLocked: Bool { MagicState.shared.stage != nil }
 
+    // Playback can scroll a different clip under a stationary pointer.
+    private func refreshHoverAfterScroll() {
+        guard case .none = drag, !magicLocked,
+              let window, window.isKeyWindow, NSEvent.pressedMouseButtons == 0 else { return }
+        let point = window.mouseLocationOutsideOfEventStream
+        guard window.contentView?.hitTest(point) === self else { return }
+        updateHover(at: convert(point, from: nil))
+    }
+
     override func mouseMoved(with event: NSEvent) {
         guard !magicLocked else { return clearHover() }
         let p = convert(event.locationInWindow, from: nil)
@@ -462,6 +492,7 @@ final class TimelineCanvas: NSView {
     }
 
     override func mouseExited(with event: NSEvent) {
+        cursor = .arrow
         if model.skimTime != nil {
             model.skim(to: nil)
             updateSkimLine()
@@ -759,12 +790,6 @@ final class TimelineCanvas: NSView {
         stopAutoscroll()
         let finished = drag
         drag = .none
-        // A trim showed its edge's frame in the viewer: back to the edit.
-        if case .trim = finished {
-            lastTrimPreview = nil
-            model.sourcePreview.clear()
-            model.engine.endStill()
-        }
         switch finished {
         case .scrub(moved: true):
             scrub(to: convert(event.locationInWindow, from: nil), exact: true)
@@ -789,6 +814,13 @@ final class TimelineCanvas: NSView {
                     proj.materializeTokens()
                     proj.resolveOverlaps(keeping: Set(moved.keys))
                 }
+            }
+            if case .trim = finished {
+                lastTrimPreview = nil
+                // Commit the new clip positions before letting the viewer leave the edge.
+                if model.isPlaying, !moved.isEmpty { model.flushRebuild() }
+                model.sourcePreview.endTrim(playing: model.isPlaying)
+                model.engine.endTrim(cache: model.media.scrubCache)
             }
         case .marker(let id, _, let moved):
             scrubReadout = nil

@@ -731,7 +731,8 @@ final class PlaybackEngine {
         awaitingAudioStart = false
         scheduledStart = nil
         let handover = handingOff
-        handingOff = false
+        let trimmed = trimHandoffCache != nil
+        endHandoff()
         if !handover { wrapped = true }
         let old = player, oldOutput = videoOutput, oldSignature = signature
         isSeeking = false
@@ -739,10 +740,15 @@ final class PlaybackEngine {
         player = spare
         videoOutput = spareOutput
         if handover {
-            // The old edit plays on until the new one's first picture is out, which can take a few frames
-            // after it starts: shown meanwhile, rather than the picture standing still. It's no use to loop with.
             retire()
-            retiring = (old, oldOutput, CACurrentMediaTime() + 0.4)
+            if trimmed {
+                // Never fall back to the pre-trim clip while the first frame decodes.
+                old.pause()
+                old.replaceCurrentItem(with: nil)
+            } else {
+                // For other edits, keep the picture moving until the new player delivers a frame.
+                retiring = (old, oldOutput, CACurrentMediaTime() + 0.4)
+            }
             spare = AVPlayer()
             configure(spare)
             spareOutput = nil
@@ -771,6 +777,18 @@ final class PlaybackEngine {
 
     /// The spare holds a new edit, getting ready to take over from the player (see `handOff`).
     private var handingOff = false
+    /// After a trim the old edit can have a different clip at the very same time.
+    /// Use the new edit's cached pictures while its player gets ready.
+    private var trimHandoffCache: ScrubCache?
+
+    private func endHandoff() {
+        handingOff = false
+        guard trimHandoffCache != nil else { return }
+        trimHandoffCache = nil
+        // Drop late renders from this edit without cancelling a subsequent drag.
+        if !stillShowing { endScrubFrames() }
+    }
+
     /// How long the last hand-over's seek and decode took, to judge how far ahead the next one starts.
     private var handoffPrep = 0.06
 
@@ -869,7 +887,7 @@ final class PlaybackEngine {
     private func settleHandoff() {
         guard handingOff, let item = spare.currentItem, let output = spareOutput, let sig = spareSignature else { return }
         let t = player.currentTime().seconds
-        handingOff = false
+        endHandoff()
         priming += 1
         swapAt = nil
         spare.pause()
@@ -882,7 +900,7 @@ final class PlaybackEngine {
     /// The edit waiting to take over is out of date: it's dropped, and the player carries on as it was.
     private func abandonHandoff() {
         guard handingOff else { return }
-        handingOff = false
+        endHandoff()
         swapAt = nil
         dropSpare()
     }
@@ -942,9 +960,7 @@ final class PlaybackEngine {
     func pullFrame() -> CVPixelBuffer? {
         if let at = swapAt, CACurrentMediaTime() >= at { swapToSpare() }
         if stillShowing {
-            // ALWAYS drain the live player on every display tick — even when `scrubReady` also has a new
-            // trim still to show — so `AVPlayerItemVideoOutput` stays hot and `lastPlayerFrame` tracks the
-            // live playhead (never staying stale on an earlier clip when the trim handle is released).
+            // Keep decoding under the trim preview so the live output is ready on release.
             if let output = videoOutput, take(from: output, display: false) != nil {
                 lastTaken = CACurrentMediaTime()
                 retire()
@@ -992,22 +1008,22 @@ final class PlaybackEngine {
             }
             return nil
         }
+        if let cache = trimHandoffCache, !scrubBusy {
+            _ = queueCachedFrame(at: currentTime, cache: cache)
+        }
         if let ready = scrubReady {
             scrubReady = nil
             lastFrame = ready.buffer
             shownTime = ready.time
             return ready.buffer
         }
+        // No cached frame yet: hold the preview instead of showing the pre-trim edit.
+        if trimHandoffCache != nil { return nil }
         if restorePlayerFrame {
             restorePlayerFrame = false
-            if isPlaying, let output = videoOutput, let live = take(from: output) {
-                lastTaken = CACurrentMediaTime()
-                retire()
-                return live
-            }
-            // Only fall back to `lastPlayerFrame` when paused or when it is genuinely fresh at the current
-            // playhead — never flash a stale frame from an earlier clip during live playback.
-            if let back = lastPlayerFrame, !isPlaying || abs(lastPlayerFrameTime - currentTime) < 0.15 {
+            // Only a parked player may need its old buffer back. During playback even
+            // a recent frame can belong to the clip on the other side of a cut.
+            if !isPlaying, let back = lastPlayerFrame {
                 lastFrame = back
                 shownTime = lastPlayerFrameTime
                 return back
@@ -1148,8 +1164,20 @@ final class PlaybackEngine {
     /// Shows the frame at `t` composited from made-ahead frames, if every video layer showing then has
     /// them. False when it can't (the player's seek has to do).
     func showScrubFrame(at t: Double, cache: ScrubCache) -> Bool {
-        guard let instruction, duration > 0, !isPlaying else { return false }
-        let at = clamp(t) + 1e-4
+        guard !isPlaying, queueCachedFrame(at: t, cache: cache) else { return false }
+        restorePlayerFrame = false
+        scrubActive = true
+        releaseScrubOnSeek = false
+        // The picture belongs here now: a seek still landing somewhere else (the one a pause makes) goes on to here
+        // when it lands, and its frame from the old place is kept off the viewer (see `take`).
+        targetTime = clamp(t)
+        return true
+    }
+
+    /// Render the current edit without moving the player or changing its playback clock.
+    private func queueCachedFrame(at t: Double, cache: ScrubCache) -> Bool {
+        guard let instruction, duration > 0 else { return false }
+        let at = clamp(t) + RenderLayer.cutTolerance
         var pictures: [Int: CIImage] = [:]
         for (i, layer) in instruction.layers.enumerated() where at >= layer.start && at < layer.end {
             switch layer.source {
@@ -1160,14 +1188,8 @@ final class PlaybackEngine {
             default: continue
             }
         }
-        restorePlayerFrame = false
-        scrubActive = true
-        releaseScrubOnSeek = false
         scrubNext = (at, pictures, nil)
         drawScrubFrame()
-        // The picture belongs here now: a seek still landing somewhere else (the one a pause makes) goes on to here
-        // when it lands, and its frame from the old place is kept off the viewer (see `take`).
-        targetTime = clamp(t)
         return true
     }
 
@@ -1175,7 +1197,7 @@ final class PlaybackEngine {
     /// from the files. False when they aren't all there (another frame, or a layer added).
     private func redrawShown(at t: Double) -> Bool {
         guard let instruction, let last = TimelineCompositor.lastPictures else { return false }
-        let at = clamp(t) + 1e-4
+        let at = clamp(t) + RenderLayer.cutTolerance
         // The frame showing at the playhead starts at or before it, less than a frame earlier.
         guard last.time <= at + 1e-3, at - last.time < 1 / fps else { return false }
         var pictures: [Int: CIImage] = [:]
@@ -1211,8 +1233,7 @@ final class PlaybackEngine {
         drawScrubFrame()
     }
 
-    /// A still went up (a trim's edge): when it ends, the player's last frame comes back, since
-    /// nothing may have changed to make it draw a new one.
+    /// A trim's edge is covering the timeline picture.
     private var stillShowing = false
     /// A scrub frame (timeline scrub or live keyframe/curve drag) is currently owning the viewer until
     /// `endScrubFrames()` hands back to `AVPlayer`, preventing late seek frames from flickering over it.
@@ -1230,13 +1251,16 @@ final class PlaybackEngine {
         seek(to: time)
     }
 
-    func endStill() {
-        guard stillShowing else { return }
+    func endTrim(cache: ScrubCache) {
+        let hadStill = stillShowing
+        guard hadStill || handingOff else { return }
         stillShowing = false
         endScrubFrames()
-        // Immediately return to the live (or paused) player frame on the very next display tick —
-        // `lastPlayerFrame` was kept fresh throughout `stillShowing`, so there is zero lag and no stale flash.
-        restorePlayerFrame = true
+        restorePlayerFrame = hadStill && !isPlaying
+        if handingOff {
+            trimHandoffCache = cache
+            _ = queueCachedFrame(at: currentTime, cache: cache)
+        }
     }
 
     func endScrubFrames() {

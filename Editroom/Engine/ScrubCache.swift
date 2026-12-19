@@ -82,8 +82,8 @@ final class ScrubCache {
         queue.removeAll()
         for layer in instruction.layers where layer.end > time && layer.start < time + 30 {
             guard let s = layer.scrub, sources[s.asset] != nil else { continue }
-            let a = s.time(at: max(time, layer.start) + 1e-4)
-            let b = s.time(at: min(layer.end, time + 30) + 1e-4)
+            let a = s.time(at: max(time, layer.start) + RenderLayer.cutTolerance)
+            let b = s.time(at: min(layer.end, time + 30) + RenderLayer.cutTolerance)
             let first = Int(max(0, a) / Self.span), last = Int(max(0, b) / Self.span)
             for n in stride(from: first, through: last, by: first <= last ? 1 : -1).prefix(9) {
                 request(Page(asset: s.asset, number: n))
@@ -97,7 +97,7 @@ final class ScrubCache {
     /// A jump outside the initial window should prepare both directions even if
     /// the user hasn't started dragging yet.
     func prioritize(_ instruction: TimelineInstruction, at time: Double) {
-        let at = time + 1e-4
+        let at = time + RenderLayer.cutTolerance
         for layer in instruction.layers where layer.start <= at && at < layer.end {
             guard let s = layer.scrub else { continue }
             _ = locate(s.asset, time: s.time(at: at), backwards: s.reversedLength != nil)

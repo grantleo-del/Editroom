@@ -1297,13 +1297,18 @@ struct InspectorView: View {
     }
 
     @ViewBuilder private func textSection(_ c: Clip) -> some View {
+        let id = c.id
         let update: (@escaping (inout TextStyle) -> Void) -> Void = { body in
             model.live { p in
-                if let i = p.index(of: c.id) { body(&p.clips[i].text) }
+                if let i = p.index(of: id) { body(&p.clips[i].text) }
             }
         }
         InspectorSection("Text", menu: sectionMenu(.text, source: c)) {
-            TitleTextBox(text: Binding(get: { c.text.string }, set: { s in update { $0.string = s } }))
+            // TextEditor reads back each keystroke before the Inspector redraws. Returning
+            // the old clip snapshot here replaces the text and sends the caret to the end.
+            TitleTextBox(text: Binding(get: { model.project.clip(id)?.text.string ?? "" },
+                                       set: { s in update { $0.string = s } }))
+                .id(id)
             // Rows like the rest of the Inspector: icon, name, then the control on the right.
             titleRow("Font", icon: "textformat") {
                 FontPicker(selection: c.text.fontName) { family in update { $0.fontName = family } }
