@@ -73,14 +73,14 @@ enum MCPTools {
                  ["asset_id": str("A library item's id."), "notes": str("What's in it, with times, like \"0-3s girl in a high chair eating noodles; 3-8s close-up, laughing at the camera, best moment 5s; bright kitchen, handheld but steady.\"")],
                  required: ["asset_id", "notes"]),
             tool("get_frame", "Get frame", "A picture of the cut at a time (default: the playhead), 640 pixels on its longer side.", ["time": num("Seconds.")], readOnly: true),
-            tool("add_clip", "Add clip", "Drags a library item onto the timeline. A video with sound brings its audio, linked.",
+            tool("add_clip", "Add clip", "Drags a library item onto the timeline. A video with sound brings its audio, linked, on an audio track that's free there (a new one if none is). What's underneath on that track is overwritten; the result lists any clips that were.",
                  ["asset_id": str("A library item's id."), "start": num("Where on the timeline (default: the end of the track)."),
                   "track": str("V1, V2… for video and photos; A1, A2… for audio (default V1 or A1)."),
                   "source_start": num("Where in the file to start (default 0)."), "duration": num("How long (default: the rest of the file; 5 for a photo).")],
                  required: ["asset_id"]),
-            tool("add_title", "Add title", "Adds a text title, typed in.", ["text": str("The words."), "start": num("Default 0."), "duration": num("Default 3."), "track": str("A video track (default: one that's free there, above V1).")], required: ["text"]),
-            tool("move_clip", "Move clip", "Moves a clip (and anything linked to it) in time, and optionally to another track of the same kind.", ["clip_id": str("A clip's id."), "start": num("New start."), "track": str("Optional new track.")], required: ["clip_id", "start"]),
-            tool("trim_clip", "Trim clip", "Moves a clip's start and/or end edge on the timeline (and its linked clip's). The source moves with the start edge.", ["clip_id": str("A clip's id."), "start": num("New start edge."), "end": num("New end edge.")], required: ["clip_id"]),
+            tool("add_title", "Add title", "Adds a text title, typed in. What's underneath on that track is overwritten; the result lists any clips that were.", ["text": str("The words."), "start": num("Default 0."), "duration": num("Default 3."), "track": str("A video track (default: one that's free there, above V1).")], required: ["text"]),
+            tool("move_clip", "Move clip", "Moves a clip (and anything linked to it) in time, and optionally to another track of the same kind. What's underneath on that track is overwritten; the result lists any clips that were.", ["clip_id": str("A clip's id."), "start": num("New start."), "track": str("Optional new track.")], required: ["clip_id", "start"]),
+            tool("trim_clip", "Trim clip", "Moves a clip's start and/or end edge on the timeline (and its linked clip's). The source moves with the start edge. An edge pulled out over another clip overwrites it; the result lists any clips that were.", ["clip_id": str("A clip's id."), "start": num("New start edge."), "end": num("New end edge.")], required: ["clip_id"]),
             tool("set_speed", "Set speed", "Speeds a clip (and its linked sound) up or slows it down, keeping the same part of the file: 4 plays four times as fast and a quarter as long (a timelapse), 0.5 is slow motion. Clips after it on the track move to stay butted up.",
                  ["clip_id": str("A clip's id."), "speed": num("0.05...100; 1 is normal.")], required: ["clip_id", "speed"]),
             tool("set_speed_ramp", "Set speed ramp", "A speed ramp on a clip (and its linked sound): it plays at `around` speed, eases into `speed` for the part of the file from `from` to `to`, then eases back. For a slow-motion moment (speed 0.25, around 1), fast-normal-fast B-roll (speed 1, around 4), or ramping into a cut (`to` left out, `speed` 4: it eases up toward the clip's end). Times are seconds in the file, like source_start. The clip's length changes; clips after it on the track move to stay butted up. remove: true takes a clip's ramp away.",
@@ -162,6 +162,7 @@ enum MCPTools {
             return text(String(data: d, encoding: .utf8) ?? "{}")
         }
         let p = now()
+        func overwrote(_ edits: [MagicEdit]) -> [[String: Any]] { Self.overwrote(edits, in: p) }
 
         switch name {
         case "get_project":
@@ -295,7 +296,17 @@ enum MCPTools {
             guard asset.kind == .image || source < asset.duration - 0.05 else { throw MCPToolError("source_start is past the end of \(asset.name) (\(round3(asset.duration))s).") }
             let rest = asset.kind == .image ? 5 : asset.duration - source
             let length = max(1 / p.fps, min((args["duration"] as? Double) ?? rest, asset.kind == .image ? 3600 : rest))
-            let audioTrack = audioOnly ? track : (p.freeTrack(.audio, start: start, duration: length) ?? p.audioTracks.first?.id ?? TrackToken.newAudio)
+            var edits: [MagicEdit] = []
+            let audioTrack: UUID
+            if audioOnly {
+                audioTrack = track
+            } else if let free = p.freeTrack(.audio, start: p.snapFrame(start), duration: p.snapFrame(length)) {
+                audioTrack = free
+            } else {
+                // Every audio track is busy there: its sound gets a new one, as in the app, and covers nothing.
+                audioTrack = UUID()
+                if asset.hasAudio { edits.append(addTrackEdit(.audio, id: audioTrack)) }
+            }
             var clips = model.makeClips(.asset(asset.id), at: p.snapFrame(start), videoTrack: audioOnly ? (p.videoTracks.first?.id ?? track) : track,
                                         audioTrack: audioTrack)
             for i in clips.indices {
@@ -303,8 +314,11 @@ enum MCPTools {
                 clips[i].duration = p.snapFrame(length)
             }
             guard !clips.isEmpty else { throw MCPToolError("Couldn't make a clip from \(asset.name).") }
-            try await perform([.place(clips, asset: asset.id)], model, who, draft)
-            return json(["added": clips.map { ["id": $0.id.uuidString, "track": trackName($0.trackID, now()), "start": round3($0.start), "end": round3($0.end)] }])
+            edits.append(.place(clips, asset: asset.id))
+            try await perform(edits, model, who, draft)
+            var out: [String: Any] = ["added": clips.map { ["id": $0.id.uuidString, "track": trackName($0.trackID, now()), "start": round3($0.start), "end": round3($0.end)] }]
+            if asset.kind == .video, !asset.hasAudio { out["note"] = "\(asset.name) has no sound, so no audio clip was added." }
+            return json(out) + overwrote(edits)
 
         case "add_title":
             let words = (args["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -333,7 +347,7 @@ enum MCPTools {
             clip.text.string = ""
             edits += [.place([clip], asset: nil), .type(clip.id, words)]
             try await perform(edits, model, who, draft)
-            return json(["added": ["id": clip.id.uuidString, "track": trackName(track, now()), "start": round3(clip.start), "end": round3(clip.end)]])
+            return json(["added": ["id": clip.id.uuidString, "track": trackName(track, now()), "start": round3(clip.start), "end": round3(clip.end)]]) + overwrote(edits)
 
         case "move_clip":
             let c = try clipArg(args, p)
@@ -343,8 +357,9 @@ enum MCPTools {
                 tracks[c.id] = try trackArg(name, p, kind: c.kind.trackKind)
             }
             let ids = Array(p.unlocked(p.linked([c.id])))
-            try await perform([.move(ids, from: c.start, to: p.snapFrame(start), tracks: tracks)], model, who, draft)
-            return json(clipsJSON(ids, now()))
+            let edits = [MagicEdit.move(ids, from: c.start, to: p.snapFrame(start), tracks: tracks)]
+            try await perform(edits, model, who, draft)
+            return json(clipsJSON(ids, now())) + overwrote(edits)
 
         case "trim_clip":
             let c = try clipArg(args, p)
@@ -366,7 +381,7 @@ enum MCPTools {
             if newEnd != c.end { edits.append(.trimTail(ids, from: c.end, to: newEnd)) }
             guard !edits.isEmpty else { return json(clipsJSON(ids, p)) }
             try await perform(edits, model, who, draft)
-            return json(clipsJSON(ids, now()))
+            return json(clipsJSON(ids, now())) + overwrote(edits)
 
         case "set_speed":
             let c = try clipArg(args, p)
@@ -656,6 +671,40 @@ enum MCPTools {
     }
 
     // MARK: Performing
+
+    /// What placing, moving or trimming clips did to the clips underneath, as an extra note after the tool's result
+    /// (none if nothing was): the agent can't see a neighbour lose its start, or a linked sound go.
+    private static func overwrote(_ edits: [MagicEdit], in p: Project) -> [[String: Any]] {
+        var kept = Set<UUID>()
+        for e in edits {
+            switch e {
+            case .place(let clips, _): kept.formUnion(clips.map(\.id))
+            case .move(let ids, _, _, _), .trimHead(let ids, _, _), .trimTail(let ids, _, _): kept.formUnion(ids)
+            default: break
+            }
+        }
+        var q = p
+        for e in edits { e.apply(&q, 1) }
+        let known = Set(p.clips.map(\.id))
+        let eps = 1e-6
+        let hit = p.clips.filter { !kept.contains($0.id) }.compactMap { c -> [String: Any]? in
+            // What's left of it: itself, and the pieces cut off it, which have new ids.
+            let left = q.clips.filter { n in
+                n.id == c.id || (!known.contains(n.id) && !kept.contains(n.id) && n.trackID == c.trackID && n.kind == c.kind
+                    && n.assetID == c.assetID && n.start >= c.start - eps && n.end <= c.end + eps)
+            }.sorted { $0.start < $1.start }
+            if left.count == 1, abs(left[0].start - c.start) < eps, abs(left[0].end - c.end) < eps { return nil }
+            var d: [String: Any] = ["id": c.id.uuidString, "name": p.name(of: c), "kind": c.kind.rawValue, "track": trackName(c.trackID, p),
+                                    "change": left.isEmpty ? "removed" : left.count == 1 ? "trimmed" : "split",
+                                    "was": ["start": round3(c.start), "end": round3(c.end)]]
+            if !left.isEmpty { d["now"] = left.map { ["start": round3($0.start), "end": round3($0.end)] } }
+            return d
+        }
+        guard !hit.isEmpty else { return [] }
+        let out: [String: Any] = ["overwrote": hit, "note": "These clips were underneath and were overwritten. If that wasn't intended, undo with history; moving the clip away again doesn't bring them back."]
+        let data = (try? JSONSerialization.data(withJSONObject: out, options: [.prettyPrinted, .sortedKeys])) ?? Data()
+        return [["type": "text", "text": String(data: data, encoding: .utf8) ?? "{}"]]
+    }
 
     /// Plays edits with the agent's cursor and waits until they're done; during a Magic edit, just
     /// makes them in the draft.
@@ -1099,14 +1148,14 @@ extension MCPTools {
                  required: ["clip_id"]),
             tool("reverse_clip", "Reverse", "Plays a clip (and its linked sound) backwards; again plays it forwards.", ["clip_id": str("A clip's id.")], required: ["clip_id"]),
             tool("detach_audio", "Detach audio", "Unlinks a video from its sound, so each can be moved, trimmed or deleted on its own.", ["clip_id": str("The video's or its sound's id.")], required: ["clip_id"]),
-            tool("duplicate_clip", "Duplicate clip", "Copies a clip (and anything linked to it) to another time.",
+            tool("duplicate_clip", "Duplicate clip", "Copies a clip (and anything linked to it) to another time. What's underneath on that track is overwritten; the result lists any clips that were.",
                  ["clip_id": str("A clip's id."), "start": num("Where the copy starts (default: straight after the clip).")], required: ["clip_id"]),
             tool("set_track", "Set track", "A track's label, switches and level.",
                  ["track": str("V1, V2… or A1, A2…"), "label": str("The track's label, shown in its header next to V1/A1 (empty clears it)."),
                   "hidden": ["type": "boolean", "description": "Video tracks."], "muted": ["type": "boolean", "description": "Audio tracks."],
                   "solo": ["type": "boolean", "description": "Audio tracks."], "locked": ["type": "boolean"], "gain_db": num("Audio tracks, -60...12.")],
                  required: ["track"]),
-            tool("add_solid", "Add solid", "Adds a solid color (a background, a flash, a color card).",
+            tool("add_solid", "Add solid", "Adds a solid color (a background, a flash, a color card). What's underneath on that track is overwritten; the result lists any clips that were.",
                  ["color": str("Hex, like #000000 (default black)."), "start": num("Default 0."), "duration": num("Default 3."), "track": str("A video track (default: one that's free there).")]),
             tool("set_solid_color", "Solid color", "Changes a solid's color.", ["clip_id": str("A solid's id."), "color": str("Hex, like #1A1A1A.")], required: ["clip_id", "color"]),
         ]
@@ -1689,8 +1738,9 @@ extension MCPTools {
                 n.start = at + (original.start - t0)
                 return n
             }
-            try await perform([.place(copies, asset: c.assetID)], model, who, draft)
-            return json(clipsJSON(copies.map(\.id), now()))
+            let edits = [MagicEdit.place(copies, asset: c.assetID)]
+            try await perform(edits, model, who, draft)
+            return json(clipsJSON(copies.map(\.id), now())) + overwrote(edits, in: p)
 
         case "set_track":
             guard let tn = args["track"] as? String else { throw MCPToolError("track is needed (V1, A1…).") }
@@ -1738,7 +1788,7 @@ extension MCPTools {
             solid.color = color
             edits.append(.place([solid], asset: nil))
             try await perform(edits, model, who, draft)
-            return json(clipsJSON([solid.id], now()))
+            return json(clipsJSON([solid.id], now())) + overwrote(edits, in: p)
 
         case "set_solid_color":
             let c = try clipArg(args, p)
