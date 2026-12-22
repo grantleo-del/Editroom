@@ -3183,6 +3183,53 @@ enum SelfTest {
             ok = ok && good
         }
         await testMcpRemoveRange()
+        // An export whose reader gets stuck or fails partway carries on with a new one: the same frames at the same
+        // times, looking the same, with the same sound. One that never gives a frame again fails, and leaves no file.
+        func testExportResume() async {
+            func frames(_ url: URL) async -> (times: [Double], looks: [[Int]], sound: Double) {
+                let asset = AVURLAsset(url: url)
+                guard let track = try? await asset.loadTracks(withMediaType: .video).first, let reader = try? AVAssetReader(asset: asset) else { return ([], [], 0) }
+                let sound = (try? await asset.loadTracks(withMediaType: .audio).first?.load(.timeRange).duration.seconds) ?? 0
+                let out = AVAssetReaderTrackOutput(track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange])
+                reader.add(out)
+                reader.startReading()
+                var times: [Double] = [], looks: [[Int]] = []
+                while let b = out.copyNextSampleBuffer() {
+                    guard let px = CMSampleBufferGetImageBuffer(b) else { continue }
+                    CVPixelBufferLockBaseAddress(px, .readOnly)
+                    let w = CVPixelBufferGetWidthOfPlane(px, 0), h = CVPixelBufferGetHeightOfPlane(px, 0), row = CVPixelBufferGetBytesPerRowOfPlane(px, 0)
+                    let y = CVPixelBufferGetBaseAddressOfPlane(px, 0)!.assumingMemoryBound(to: UInt8.self)
+                    looks.append((0..<144).map { k in Int(y[(k / 16 * 2 + 1) * h / 18 * row + (k % 16 * 2 + 1) * w / 32]) })
+                    CVPixelBufferUnlockBaseAddress(px, .readOnly)
+                    times.append(CMSampleBufferGetPresentationTimeStamp(b).seconds)
+                }
+                return (times, looks, sound)
+            }
+            func run(_ name: String, _ trouble: [Int: ExportFrames.Trouble]) async -> (ok: Bool, url: URL) {
+                ExportFrames.simulated = trouble
+                defer { ExportFrames.simulated = [:] }
+                let url = outDir.appendingPathComponent(name), e = Exporter()
+                e.start(project: project, media: media, settings: ExportSettings(), url: url)
+                while e.state == .running { try? await Task.sleep(nanoseconds: 50_000_000) }
+                return (e.state == .done(url), url)
+            }
+            let plain = await run("resume_plain.mp4", [:])
+            let hurt = await run("resume_hurt.mp4", [0: .stuck, 37: .stuck, 61: .failed, 90: .stuck])
+            let a = await frames(plain.url), b = await frames(hurt.url)
+            let timesOK = !a.times.isEmpty && a.times.count == b.times.count && zip(a.times, b.times).allSatisfy { abs($0 - $1) < 1e-4 }
+            let apart = zip(a.looks, b.looks).map { p, q in Double(zip(p, q).reduce(0) { $0 + abs($1.0 - $1.1) }) / Double(max(1, p.count)) }.max() ?? 999
+            let soundOK = a.sound > 0 && abs(a.sound - b.sound) < 0.001
+            let dead = await run("resume_dead.mp4", [20: .dead])
+            let gone = !dead.ok && !FileManager.default.fileExists(atPath: dead.url.path)
+            let good = plain.ok && hurt.ok && timesOK && soundOK && apart < 4 && gone
+            log("EXPORT RESUME \(good ? "OK" : "FAIL") exported=\(plain.ok),\(hurt.ok) frames=\(a.times.count),\(b.times.count) times=\(timesOK) apart=\(String(format: "%.2f", apart)) sound=\(soundOK) givesUp=\(gone)")
+            ok = ok && good
+        }
+        await testExportResume()
+        // Playback's sound survives loops over silent stretches and readers that give up partway.
+        let playbackSound = await checkPlaybackSound(outDir)
+        log("PLAYBACK SOUND \(playbackSound.ok ? "OK" : "FAIL") \(playbackSound.detail)")
+        ok = ok && playbackSound.ok
         // A clip placed, moved or trimmed over others tells the agent which ones it trimmed, split or removed (their
         // linked sound too), and says nothing when it lands on empty track.
         func testMcpOverwrote() async {
@@ -3234,6 +3281,133 @@ enum SelfTest {
             ok = ok && good
         }
         await testMcpOverwrote()
+        // Agents start, save and open projects: each in its own tab, never over another file unless asked, with nothing
+        // opened when the path is wrong, and missing media said in the answer rather than asked about in a dialog.
+        func testMcpProjects() async {
+            let ws = Workspace.shared, fm = FileManager.default
+            let dir = outDir.appendingPathComponent("agent-projects")
+            try? fm.removeItem(at: dir)
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            var checks: [String: Bool] = [:]
+            func call(_ name: String, _ args: [String: Any] = [:]) async -> (out: [String: Any], error: String?) {
+                do {
+                    let r = try await MCPTools.call(name, args, model: ws.active, client: nil)
+                    return ((try? JSONSerialization.jsonObject(with: Data((r.first?["text"] as? String ?? "").utf8))) as? [String: Any] ?? [:], nil)
+                } catch { return ([:], (error as? MCPToolError)?.message ?? "\(error)") }
+            }
+            func path(_ name: String) -> String { dir.appendingPathComponent(name).path }
+            /// The answer's path is that file (/tmp and /private/tmp are the same place).
+            func at(_ p: Any?, _ name: String) -> Bool { (p as? String).map { Workspace.sameFile(URL(fileURLWithPath: $0), URL(fileURLWithPath: path(name))) } == true }
+            func clips(in name: String) -> Int? {
+                (try? Data(contentsOf: URL(fileURLWithPath: path(name)))).flatMap { try? JSONDecoder().decode(SavedDocument.self, from: $0) }?.project.clips.count
+            }
+            let before = ws.tabs.count
+            if let video = project.assets.first(where: { $0.kind == .video && $0.duration >= 3 }) {
+                // Wrong paths open nothing.
+                let relative = await call("new_project", ["path": "One.room"]), nowhere = await call("new_project", ["path": path("no/One.room")])
+                let absent = await call("open_project", ["path": path("absent.room")]), media = await call("open_project", ["path": video.path])
+                try? Data("not a project".utf8).write(to: URL(fileURLWithPath: path("broken.room")))
+                let broken = await call("open_project", ["path": path("broken.room")])
+                let unsaved = await call("save_project")
+                checks["refused"] = [relative, nowhere, absent, media, broken, unsaved].allSatisfy { $0.error != nil } && ws.tabs.count == before
+                // New, filled and saved.
+                let one = await call("new_project", ["path": path("One")])
+                let first = ws.active
+                checks["new"] = one.out["name"] as? String == "One" && at(one.out["path"], "One.room") && clips(in: "One.room") == 0
+                _ = await call("import_media", ["paths": [video.path]])
+                if let id = first.project.assets.first?.id.uuidString { _ = await call("add_clip", ["asset_id": id, "duration": 2.0]) }
+                let made = first.project.clips.count
+                let saved = await call("save_project")
+                checks["save"] = made > 0 && saved.error == nil && clips(in: "One.room") == made && !first.isDirty
+                // Another: the first stays open, and can't be saved over, even when asked.
+                let taken = await call("new_project", ["path": path("One.room")])
+                _ = await call("new_project")
+                let second = ws.active
+                checks["new_tab"] = taken.error != nil && second !== first && second.isBlank && ws.tabs.contains { $0 === first }
+                let over = await call("save_project", ["path": path("One.room"), "overwrite": true])
+                checks["open_elsewhere"] = over.error != nil && clips(in: "One.room") == made
+                try? fm.copyItem(atPath: path("One.room"), toPath: path("Old.room"))
+                let kept = await call("save_project", ["path": path("Old.room")])
+                let keptOK = kept.error != nil && clips(in: "Old.room") == made
+                let replaced = await call("save_project", ["path": path("Old.room"), "overwrite": true])
+                checks["overwrite"] = keptOK && replaced.error == nil && clips(in: "Old.room") == 0 && second.title == "Old"
+                // Open already, by another way of writing its path: its tab comes to the front, as it was.
+                try? fm.createSymbolicLink(atPath: path("link.room"), withDestinationPath: path("One.room"))
+                let again = await call("open_project", ["path": path("link.room")])
+                checks["was_open"] = again.out["was_open"] as? Bool == true && ws.active === first && first.project.clips.count == made
+                // Media gone: said in the answer.
+                var lost = first.project
+                for i in lost.assets.indices { lost.assets[i].path = "/nowhere/gone.mp4"; lost.assets[i].bookmark = nil; lost.assets[i].relativePath = nil }
+                try? JSONEncoder().encode(SavedDocument(project: lost)).write(to: URL(fileURLWithPath: path("Lost.room")))
+                let gone = await call("open_project", ["path": path("Lost.room")])
+                checks["missing"] = (gone.out["missing_media"] as? [Any])?.count == 1 && gone.out["clips"] as? Int == made && ws.active !== first
+                let seen = await call("get_project")
+                checks["get_project"] = at(seen.out["path"], "Lost.room")
+            }
+            // As it was: one empty tab.
+            for tab in ws.tabs { tab.dropUnsaved() }
+            while ws.tabs.count > before, let last = ws.tabs.last { ws.close(last) }
+            ws.active.closeProject()
+            checks["tidy"] = ws.tabs.count == before && ws.active.isBlank
+            let good = checks.count == 10 && checks.values.allSatisfy { $0 }
+            log("MCP PROJECTS \(good ? "OK" : "FAIL") \(checks.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))")
+            ok = ok && good
+        }
+        await testMcpProjects()
+        // The person changes tabs while an agent works: its next edit is refused rather than made in the other project,
+        // until it (or the person) goes back, or it looks at the one in front. The same when a project is opened in place.
+        func testMcpTabSwitch() async {
+            let ws = Workspace.shared, before = ws.tabs.count
+            let dir = outDir.appendingPathComponent("agent-tabs")
+            try? FileManager.default.removeItem(at: dir)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let agent = MCPServer.Client(id: "selftest-a", name: "Agent", lastSeen: Date()), other = MCPServer.Client(id: "selftest-b", name: "Agent", lastSeen: Date())
+            func call(_ name: String, _ args: [String: Any] = [:], as c: MCPServer.Client? = nil) async -> (ok: Bool, text: String) {
+                let r = await MCPHandler.handle(["jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": ["name": name, "arguments": args]], client: c ?? agent)
+                let result = r["result"] as? [String: Any]
+                return (result?["isError"] as? Bool == false, (result?["content"] as? [[String: Any]] ?? []).compactMap { $0["text"] as? String }.joined(separator: "\n"))
+            }
+            func titles(_ m: EditorModel) -> Int { m.project.clips.filter { $0.kind == .text }.count }
+            var checks: [String: Bool] = [:]
+            let file = dir.appendingPathComponent("Wedding.room")
+            let made = await call("new_project", ["path": file.path])
+            let wedding = ws.active
+            let added = await call("add_title", ["text": "One"])
+            checks["works"] = made.ok && added.ok && titles(wedding) == 1
+            // The person opens another tab.
+            ws.newTab()
+            let vacation = ws.active
+            let stray = await call("add_title", ["text": "Two"])
+            checks["refused"] = !stray.ok && stray.text.contains("Wedding") && stray.text.contains(file.lastPathComponent)
+                && vacation !== wedding && titles(vacation) == 0 && titles(wedding) == 1
+            checks["export_status"] = await call("export_status").ok
+            // Asking how an export is going doesn't settle it in the other project, and another agent isn't held up.
+            let still = await call("set_sequence", ["width": 1080, "height": 1920])
+            let second = await call("add_title", ["text": "Three"], as: other)
+            checks["others"] = !still.ok && second.ok && titles(vacation) == 1 && vacation.project.width != 1080
+            // The person goes back: it carries on.
+            ws.select(wedding)
+            let back = await call("add_title", ["text": "Four", "start": 5.0])
+            checks["back"] = back.ok && titles(wedding) == 2
+            // Looking at the one in front says it's another project, and then works there; open_project goes back.
+            ws.select(vacation)
+            let look = await call("get_project"), here = await call("add_title", ["text": "Five", "start": 5.0])
+            checks["look"] = look.ok && look.text.contains("Wedding") && here.ok && titles(vacation) == 2
+            let reopened = await call("open_project", ["path": file.path]), there = await call("add_title", ["text": "Six", "start": 9.0])
+            checks["reopen"] = reopened.ok && there.ok && ws.active === wedding && titles(wedding) == 3
+            // Another project in the same tab.
+            wedding.dropUnsaved()
+            wedding.load(Project(), url: nil)
+            let replaced = await call("add_title", ["text": "Seven"])
+            checks["replaced"] = !replaced.ok && titles(wedding) == 0
+            for tab in ws.tabs { tab.dropUnsaved() }
+            while ws.tabs.count > before, let last = ws.tabs.last { ws.close(last) }
+            ws.active.closeProject()
+            let good = checks.count == 8 && checks.values.allSatisfy { $0 }
+            log("MCP TAB SWITCH \(good ? "OK" : "FAIL") \(checks.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))")
+            ok = ok && good
+        }
+        await testMcpTabSwitch()
         // The newer MCP tools: markers and in/out, reframing, title style, solids, freeze, reverse, detach,
         // duplicate, track switches, search and export; each change one undo step; export refused in Magic.
         func testMcpMore() async {
@@ -4258,6 +4432,71 @@ enum SelfTest {
         }
         testCaptions()
         ok = equalizerChecks(project: project, media: media) && ok
+        func testScopes() async {
+            // The scopes put known colours where they belong, in SDR and HDR, and drop everything when hidden.
+            func frame(hdr: Bool, _ colour: (Int) -> [Float]) -> CVPixelBuffer {
+                var made: CVPixelBuffer?
+                CVPixelBufferCreate(nil, 512, 288, hdr ? kCVPixelFormatType_64RGBAHalf : kCVPixelFormatType_32BGRA, nil, &made)
+                let buffer = made!
+                CVPixelBufferLockBaseAddress(buffer, [])
+                for y in 0..<288 {
+                    let row = CVPixelBufferGetBaseAddress(buffer)! + y * CVPixelBufferGetBytesPerRow(buffer)
+                    for x in 0..<512 {
+                        let c = colour(x)
+                        for i in 0..<3 {
+                            if hdr { row.assumingMemoryBound(to: UInt16.self)[x * 4 + i] = c[i].isNaN ? 0x7E00 : c[i] == 0 ? 0 : c[i] == 1 ? 0x3C00 : 0x7C00 }
+                            else { row.assumingMemoryBound(to: UInt8.self)[x * 4 + 2 - i] = UInt8(c[i] * 255) }
+                        }
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(buffer, [])
+                return buffer
+            }
+            func lit(_ image: CGImage?, _ x: Int, _ y: Int) -> Bool {
+                guard let image, let context = CGContext(data: nil, width: 256, height: 256, bitsPerComponent: 8, bytesPerRow: 256,
+                                                         space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0) else { return false }
+                context.draw(image, in: CGRect(x: 0, y: 0, width: 256, height: 256))
+                return context.data!.assumingMemoryBound(to: UInt8.self)[y * 256 + x] > 40
+            }
+            var good = true
+            for hdr in [false, true] {
+                // Black on the left, white on the right; then all red; then values out of range.
+                let halves = VideoScopes.read(frame(hdr: hdr) { $0 < 256 ? [0, 0, 0] : [1, 1, 1] })
+                good = good && lit(halves?.waveform, 10, 255) && lit(halves?.waveform, 245, 0) && !lit(halves?.waveform, 10, 0)
+                    && !lit(halves?.waveform, 245, 255) && lit(halves?.vectorscope, 128, 127)
+                let red = VideoScopes.read(frame(hdr: hdr) { _ in [1, 0, 0] })
+                let at = VideoScopes.target(255, 0, 0, hdr: hdr)
+                good = good && lit(red?.parade, 40, 0) && lit(red?.parade, 125, 255) && lit(red?.parade, 210, 255) && !lit(red?.parade, 125, 0)
+                    && lit(red?.vectorscope, Int((at.x * 255).rounded()), Int((at.y * 255).rounded())) && !lit(red?.vectorscope, 128, 127)
+                    && at.y < 0.01 && at.x < 0.45
+            }
+            let odd = VideoScopes.read(frame(hdr: true) { $0 < 256 ? [.nan, .nan, .nan] : [.infinity, 1, 1] })
+            good = good && lit(odd?.waveform, 10, 255) && lit(odd?.waveform, 245, 0)
+            // A quarter, a half and just under one, as half-floats.
+            good = good && [0x3400, 0x3800, 0x3BFF].map { VideoScopes.level(half: $0) } == [63, 127, 254]
+            let scopes = VideoScopes()
+            let picture = frame(hdr: false) { _ in [0.5, 0.5, 0.5] }
+            scopes.update(picture)
+            for _ in 0..<100 where scopes.traces == nil { try? await Task.sleep(nanoseconds: 20_000_000) }
+            let shown = scopes.traces != nil
+            scopes.update(nil)
+            let hidden = scopes.traces == nil
+            // Hidden while a frame is being read: it isn't shown when it's ready.
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            scopes.update(picture)
+            scopes.update(nil)
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            let dropped = scopes.traces == nil
+            var large: CVPixelBuffer?
+            CVPixelBufferCreate(nil, 3840, 2160, kCVPixelFormatType_32BGRA, nil, &large)
+            let from = CACurrentMediaTime()
+            for _ in 0..<20 { _ = VideoScopes.read(large!) }
+            let each = (CACurrentMediaTime() - from) * 1000 / 20
+            good = good && shown && hidden && dropped
+            log("SCOPES \(good ? "OK" : "FAIL") shown=\(shown) hidden=\(hidden) dropped=\(dropped) \(String(format: "%.2f", each)) ms a 4K frame")
+            ok = ok && good
+        }
+        await testScopes()
         func testLogLook() {
             // Apple Log with a .cube look made for Log keeps its Log image; anything else is converted as before.
             let rt = MediaRuntime(asset: AVURLAsset(url: URL(fileURLWithPath: "/dev/null")))

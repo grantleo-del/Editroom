@@ -19,7 +19,8 @@ enum MCPTools {
     look_at_media shows you a clip or photo, and get_frame shows you the cut; search_media finds shots by what they \
     show or what's said. After looking at a clip, save what you saw with note_media; list_media gives those notes \
     back next time, so trust a clip's notes and look again only for an exact frame. Each edit is shown to the person with your own cursor and can be undone with history. \
-    auto_edit builds a whole cut on its own, and export delivers it to a file (vertical, square or portrait too, at a \
+    new_project, open_project and save_project (with a path) start, open and save projects, each in its own tab; the \
+    other tools always work on the tab in front, and are refused if the person has changed tabs since your last call. auto_edit builds a whole cut on its own, and export delivers it to a file (vertical, square or portrait too, at a \
     loudness target).
     """
 
@@ -141,7 +142,13 @@ enum MCPTools {
             tool("playback", "Playback", "Play, pause or move the playhead.", ["action": ["type": "string", "enum": ["play", "pause", "seek"]], "time": num("For seek.")], required: ["action"]),
             tool("history", "Undo or redo", "Undoes or redoes the last change (each tool call is one change).", ["action": ["type": "string", "enum": ["undo", "redo"]]], required: ["action"]),
             tool("auto_edit", "Auto edit", "Builds a whole cut from the library on its own: best moments, cut to the beat of a song if there is one, titled. Replaces what's on the timeline (one undo brings it back)."),
-            tool("save_project", "Save project", "Saves the project to its file. A project that's never been saved has to be saved by the person."),
+            tool("new_project", "New project", "Starts an empty project, in a tab of its own (or the tab in front, if that's empty). What was open stays open in its tab. Every tool then works on the new one. Give a path to save it there straight away.",
+                 ["path": str("Where to save it, like ~/Movies/My Film.room. The folder has to exist, and there can't be a file there already. Without one it's Untitled until it's saved.")]),
+            tool("open_project", "Open project", "Opens an Editroom project file (.room) in a tab, or brings its tab to the front if it's open already, and answers once it's ready to edit. What was open stays open in its tab. Every tool then works on this one. Says which of its media can't be found.",
+                 ["path": str("The project file's path.")], required: ["path"]),
+            tool("save_project", "Save project", "Saves the project to its file. With a path, saves it there and carries on in that file, as Save As does; a project that's never been saved needs one.",
+                 ["path": str("Where to save it, like ~/Movies/My Film.room (default: the file it's in). The folder has to exist."),
+                  "overwrite": ["type": "boolean", "description": "Replace another project already at that path. Only if the person asked for it (default false)."]]),
         ] + moreDefinitions
     }
 
@@ -166,7 +173,8 @@ enum MCPTools {
 
         switch name {
         case "get_project":
-            return json(projectJSON(p, title: model.title, playhead: draft?.playhead ?? model.playhead))
+            return json(projectJSON(p, title: model.title, playhead: draft?.playhead ?? model.playhead)
+                .merging(["path": model.openPath ?? NSNull()]) { $1 })
 
         case "list_media":
             // Labels most of the library shares ("structure", "people" in a vlog) don't tell clips apart: left out.
@@ -660,14 +668,104 @@ enum MCPTools {
 
         case "save_project":
             try notInMagic()
-            guard model.fileURL != nil else { throw MCPToolError("This project has never been saved; ask the person to save it (File > Save).") }
-            model.save()
-            return text("Saved.")
+            guard !model.needsRestore else { throw MCPToolError("Editroom is still opening this project. Try again in a moment.") }
+            guard args["path"] != nil || model.fileURL != nil else {
+                throw MCPToolError("This project has never been saved. Give a path to save it to, or ask the person to save it (File > Save).")
+            }
+            let url = try args["path"].map { try saveTarget($0, for: model, overwrite: args["overwrite"] as? Bool ?? false) } ?? model.fileURL!
+            try save(model, to: url)
+            return json(["saved": true, "name": model.title, "path": model.openPath ?? url.path])
+
+        case "new_project":
+            try notInMagic()
+            // Checked before anything opens, so a wrong path leaves no empty tab behind.
+            let url = try args["path"].map { try saveTarget($0, for: nil, overwrite: false) }
+            try await Workspace.shared.readyToSwitch()
+            let tab = try Workspace.shared.emptyTab()
+            if let url { try save(tab, to: url) }
+            return json(openedJSON(tab))
+
+        case "open_project":
+            try notInMagic()
+            let url = try pathArg(args["path"])
+            var folder: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &folder), !folder.boolValue else { throw MCPToolError("There's no file at \(url.path).") }
+            guard EditorModel.isProjectFile(url) else { throw MCPToolError("\(url.lastPathComponent) isn't an Editroom project (.room). To add media, use import_media.") }
+            try await Workspace.shared.readyToSwitch()
+            let tab: EditorModel
+            let already = Workspace.shared.tab(holding: url)
+            if let already {
+                Workspace.shared.select(already)
+                guard Workspace.shared.active === already else { throw MCPToolError("Couldn't bring \(url.lastPathComponent)'s tab to the front.") }
+                tab = already
+            } else {
+                // Read once first: one that can't be opened leaves no empty tab behind.
+                guard let data = try? Data(contentsOf: url), (try? JSONDecoder().decode(SavedDocument.self, from: data)) != nil else {
+                    throw MCPToolError("Couldn't open \(url.lastPathComponent): it can't be read, or it isn't an Editroom project.")
+                }
+                tab = try Workspace.shared.emptyTab()
+                // Missing media is reported in the answer rather than in a dialog the agent can't see.
+                do { try tab.openFile(url, offerLocate: false) } catch { throw MCPToolError("Couldn't open \(url.lastPathComponent).") }
+            }
+            let ready = await tab.finishedLoading(within: 60)
+            var out = openedJSON(tab)
+            if already != nil { out["was_open"] = true }
+            if !ready { out["note"] = "Its media is still loading. Wait a little before editing." }
+            return json(out)
 
         default:
             if let out = try await callMore(name, args, model: model, who: who, draft: draft) { return out }
             throw MCPToolError("No tool called \(name).")
         }
+    }
+
+    // MARK: Projects
+
+    /// A file's path as an agent gives it: whole, or from the home folder with ~.
+    private static func pathArg(_ value: Any?) throws -> URL {
+        guard let raw = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { throw MCPToolError("path is needed.") }
+        let path = (raw as NSString).expandingTildeInPath
+        guard path.hasPrefix("/") else { throw MCPToolError("Give the whole path, starting with / or ~.") }
+        return URL(fileURLWithPath: path).standardizedFileURL
+    }
+
+    /// Where to save a project: always a .room file, in a folder that exists, and never over another file unless
+    /// that's asked for. `model` is the project being saved (nil: a new one).
+    private static func saveTarget(_ value: Any, for model: EditorModel?, overwrite: Bool) throws -> URL {
+        var url = try pathArg(value)
+        let fm = FileManager.default
+        var folder: ObjCBool = false
+        if fm.fileExists(atPath: url.path, isDirectory: &folder), folder.boolValue { throw MCPToolError("\(url.path) is a folder. Add a file name, like \(url.path)/My Film.room.") }
+        if let model, let own = model.fileURL, Workspace.sameFile(own, url) { return own }
+        if url.pathExtension.lowercased() != "room" { url = url.appendingPathExtension("room") }
+        let parent = url.deletingLastPathComponent()
+        guard fm.fileExists(atPath: parent.path, isDirectory: &folder), folder.boolValue else { throw MCPToolError("There's no folder at \(parent.path).") }
+        if let model, let own = model.fileURL, Workspace.sameFile(own, url) { return own }
+        if Workspace.shared.tabs.contains(where: { $0 !== model && $0.openPath.map { Workspace.sameFile(URL(fileURLWithPath: $0), url) } == true }) {
+            throw MCPToolError("\(url.lastPathComponent) is open in another tab. Save under another name.")
+        }
+        if fm.fileExists(atPath: url.path, isDirectory: &folder) {
+            guard !folder.boolValue else { throw MCPToolError("\(url.path) is a folder.") }
+            guard overwrite else {
+                throw MCPToolError(model == nil ? "There's already a file at \(url.path). Choose another name, or use open_project to open it."
+                    : "There's already a file at \(url.path). Choose another name, or set overwrite if the person wants it replaced.")
+            }
+        }
+        return url
+    }
+
+    private static func save(_ model: EditorModel, to url: URL) throws {
+        do { try model.save(as: url) } catch { throw MCPToolError("Couldn't save to \(url.path): \(error.localizedDescription)") }
+    }
+
+    /// The project now in front, in short.
+    private static func openedJSON(_ model: EditorModel) -> [String: Any] {
+        let p = model.project
+        var d: [String: Any] = ["name": model.title, "path": model.openPath ?? NSNull(), "clips": p.clips.count, "media": p.assets.count,
+                                "sequence": ["width": p.width, "height": p.height, "fps": p.fps, "duration": round3(p.duration)]]
+        let missing = model.missingAssets
+        if !missing.isEmpty { d["missing_media"] = missing.map { ["name": $0.name, "path": $0.path] } }
+        return d
     }
 
     // MARK: Performing

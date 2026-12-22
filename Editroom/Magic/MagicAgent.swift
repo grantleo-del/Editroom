@@ -53,7 +53,7 @@ final class MagicAgent: ObservableObject {
         let text: String
         /// It changed the timeline (so there's something to undo).
         let changed: Bool
-        /// "Opus 5.5 · Low · 54s"
+        /// "Opus 5.6 · Low · 54s"
         var detail = ""
     }
 
@@ -159,7 +159,8 @@ final class MagicAgent: ObservableObject {
         case .claude:
             let efforts = ["low", "medium", "high", "xhigh", "max"]
             return [
-                ("claude-opus-5-5", "Opus 5.5", "Best edits"), ("claude-sonnet-5-5", "Sonnet 5.5", "Fast"),
+                ("claude-opus-5-6", "Opus 5.6", "Best edits"), ("claude-opus-5-5", "Opus 5.5", "Previous Opus"),
+                ("claude-sonnet-5-5", "Sonnet 5.5", "Fast"),
                 ("claude-haiku-5-5", "Haiku 5.5", "Fastest"), ("claude-fable-5-2", "Fable 5.2", "Most capable"),
             ].map { ModelOption(id: $0.0, name: $0.1, blurb: $0.2, efforts: efforts) }
         case .chatgpt:
@@ -217,7 +218,7 @@ final class MagicAgent: ObservableObject {
         UserDefaults.standard.set(effort, forKey: "magicEffort.\(kind.rawValue)")
     }
 
-    /// "Opus 5.5 · Low"
+    /// "Opus 5.6 · Low"
     func modelLabel(for kind: Kind) -> String {
         let e = effort(for: kind)
         return e.isEmpty ? modelName(for: kind) : "\(modelName(for: kind)) · \(Self.effortName(e))"
@@ -598,6 +599,7 @@ final class MagicAgent: ObservableObject {
                 "--tools", "WebSearch,WebFetch",
                 "--allowedTools", "mcp__editroom", "WebSearch", "WebFetch",
                 "--disallowedTools", "mcp__editroom__auto_edit", "mcp__editroom__import_media", "mcp__editroom__save_project",
+                "mcp__editroom__new_project", "mcp__editroom__open_project",
                 "mcp__editroom__export",
             ]
             if !model(for: kind).isEmpty { p.arguments! += ["--model", model(for: kind)] }
