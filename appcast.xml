@@ -3,17 +3,14 @@
   <channel>
     <title>Editroom</title>
     <item>
-      <title>Version 1.5</title>
-      <pubDate>Mon, 21 Dec 2026 21:58:03 +0000</pubDate>
-      <sparkle:version>45</sparkle:version>
-      <sparkle:shortVersionString>1.5</sparkle:shortVersionString>
+      <title>Version 1.5.1</title>
+      <pubDate>Tue, 22 Dec 2026 04:39:58 +0000</pubDate>
+      <sparkle:version>46</sparkle:version>
+      <sparkle:shortVersionString>1.5.1</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-      <link>https://github.com/robbietilton/Editroom/releases/tag/v1.5</link>
-      <changes><![CDATA[Added Claude Opus 5.6 to Magic.
-Fixed sound cutting out during looped playback.
-Fixed sound not following the loop when Loop is turned on or off.
-Playback sound now recovers if macOS stops reading a file partway.]]></changes>
-      <enclosure url="https://github.com/robbietilton/Editroom/releases/download/v1.5/Editroom.dmg" sparkle:edSignature="6r+u1JsxdYD4veAQg9sAXfPy66IXz/pQxE5XWZ2gsztvWCxEE4E3uGByccGG8k1Lf3Btw6ZsFqP2/qKfa/NYDg==" length="13489958" type="application/octet-stream"/>
+      <link>https://github.com/robbietilton/Editroom/releases/tag/v1.5.1</link>
+      <changes><![CDATA[Improved playback stability and sound reliability.]]></changes>
+      <enclosure url="https://github.com/robbietilton/Editroom/releases/download/v1.5.1/Editroom.dmg" sparkle:edSignature="hSfGyw4faijZwSfUUbjQdhFUOWErlH5DwcdGFK3rPS6dUHN10bZY91gYhPfK+FxycTAnV1WM6U5xx7SJt3/gDQ==" length="13500112" type="application/octet-stream"/>
     </item>
   </channel>
 </rss>

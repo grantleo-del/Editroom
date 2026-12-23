@@ -3230,6 +3230,44 @@ enum SelfTest {
         let playbackSound = await checkPlaybackSound(outDir)
         log("PLAYBACK SOUND \(playbackSound.ok ? "OK" : "FAIL") \(playbackSound.detail)")
         ok = ok && playbackSound.ok
+        // Edited while playing, then paused before the edit has taken over (it could quit Editroom); and sound that's
+        // stopped while the picture plays starts again.
+        func testEditThenPause() async {
+            let engine = PlaybackEngine()
+            defer { engine.unload() }
+            var p = project
+            for i in p.audioTracks.indices { p.audioTracks[i].gainDB = -60 }
+            guard let i = p.clips.firstIndex(where: { $0.kind == .video }) else { return }
+            func run(_ seconds: Double) async {
+                let end = CACurrentMediaTime() + seconds
+                while CACurrentMediaTime() < end {
+                    engine.serviceLoop()
+                    _ = engine.pullFrame()
+                    try? await Task.sleep(for: .milliseconds(16))
+                }
+            }
+            engine.rebuild(project: p, media: media, at: 0)
+            await run(0.5)
+            var paused = 0
+            for n in 0..<8 {
+                engine.play(from: 0)
+                await run(0.4)
+                p.clips[i].duration += n % 2 == 0 ? -0.2 : 0.2
+                engine.rebuild(project: p, media: media, at: engine.currentTime)
+                try? await Task.sleep(for: .milliseconds(n * 10))
+                engine.pause()
+                if !engine.isPlaying, !engine.isEmpty { paused += 1 }
+                await run(0.2)
+            }
+            engine.play(from: 0)
+            await run(0.6)
+            engine.audio.stop()
+            await run(1)
+            let sound = !engine.audio.isStopped && engine.isPlaying
+            log("EDIT THEN PAUSE \(paused == 8 && sound ? "OK" : "FAIL") paused=\(paused)/8 soundBack=\(sound) length=\(String(format: "%.1f", p.duration))")
+            ok = ok && paused == 8 && sound
+        }
+        await testEditThenPause()
         // A clip placed, moved or trimmed over others tells the agent which ones it trimmed, split or removed (their
         // linked sound too), and says nothing when it lands on empty track.
         func testMcpOverwrote() async {
