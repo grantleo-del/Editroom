@@ -71,6 +71,26 @@ enum SelfTest {
             }
             return
         }
+        // `Editroom --speed-probe <file>`: plays the file at every Playback Speed and reports how fast it really went, how
+        // far the sound got from the picture, and whether looping, editing and changing speed while it plays hold up.
+        if let i = args.firstIndex(of: "--speed-probe"), args.count > i + 1 {
+            let file = URL(fileURLWithPath: args[i + 1])
+            Task { @MainActor in
+                await speedProbe(file)
+                exit(0)
+            }
+            return
+        }
+        // `Editroom --play-probe <file>`: at normal speed, how long Play takes to start, how evenly new frames come, and how
+        // an edit while playing and looping go. For comparing one build's playback with another's.
+        if let i = args.firstIndex(of: "--play-probe"), args.count > i + 1 {
+            let file = URL(fileURLWithPath: args[i + 1])
+            Task { @MainActor in
+                await playProbe(file)
+                exit(0)
+            }
+            return
+        }
         // `Editroom --loop-probe <file>`: plays a 3-second timeline of that one file with Loop on, ticking as the viewer
         // does, and reports every time the playhead goes backwards (once per loop is right; more is flicker).
         if let i = args.firstIndex(of: "--loop-probe"), args.count > i + 1 {
@@ -465,6 +485,38 @@ enum SelfTest {
             && luma[279] < 32 && abs(luma[280] - luma[274]) < 8
     }
 
+    /// A 2-second sound file with one recording per tone.
+    private static func writeTones(_ tones: [Double], to url: URL) -> Bool {
+        try? FileManager.default.removeItem(at: url)
+        let rate = 48000, count = rate * 2
+        var asbd = AudioStreamBasicDescription(mSampleRate: Double(rate), mFormatID: kAudioFormatLinearPCM,
+                                               mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+                                               mBytesPerPacket: 2, mFramesPerPacket: 1, mBytesPerFrame: 2, mChannelsPerFrame: 1, mBitsPerChannel: 16, mReserved: 0)
+        var format: CMAudioFormatDescription?
+        CMAudioFormatDescriptionCreate(allocator: nil, asbd: &asbd, layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &format)
+        guard let format, let writer = try? AVAssetWriter(outputURL: url, fileType: .mov) else { return false }
+        let inputs = tones.map { _ in AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: format) }
+        for i in inputs { writer.add(i) }
+        guard writer.startWriting() else { return false }
+        writer.startSession(atSourceTime: .zero)
+        for (input, tone) in zip(inputs, tones) {
+            let samples = (0..<count).map { Int16(12000 * sin(2 * .pi * tone * Double($0) / Double(rate))) }
+            var block: CMBlockBuffer?, buffer: CMSampleBuffer?
+            CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: count * 2, blockAllocator: nil, customBlockSource: nil,
+                                               offsetToData: 0, dataLength: count * 2, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block)
+            guard let block else { return false }
+            CMBlockBufferReplaceDataBytes(with: samples, blockBuffer: block, offsetIntoDestination: 0, dataLength: count * 2)
+            CMAudioSampleBufferCreateReadyWithPacketDescriptions(allocator: nil, dataBuffer: block, formatDescription: format, sampleCount: count,
+                                                                 presentationTimeStamp: .zero, packetDescriptions: nil, sampleBufferOut: &buffer)
+            guard let buffer, input.append(buffer) else { return false }
+            input.markAsFinished()
+        }
+        let done = DispatchSemaphore(value: 0)
+        writer.finishWriting { done.signal() }
+        done.wait()
+        return writer.status == .completed
+    }
+
     /// A screen recording holds a picture across a long pause and a cache page boundary.
     /// At a cut, forward and reverse playback select opposite sides of the boundary.
     private static func checkScrubTiming(_ out: URL) async -> Bool {
@@ -527,6 +579,170 @@ enum SelfTest {
         reader.replies[4](image, .zero, nil)
         await Task.yield()
         return shown == [1, 2.2] && preview.current == nil
+    }
+
+    static func speedProbe(_ file: URL) async {
+        await BaseVideo.load()
+        let m = EditorModel()
+        var p = Project()
+        p.width = 1920; p.height = 1080; p.fps = 30
+        p.settingsLocked = true
+        m.load(p, url: nil)
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        let got: [MediaAsset] = await withCheckedContinuation { c in m.importFiles([file], offerMatch: false) { c.resume(returning: $0) } }
+        guard let a = got.first else { log("SPEED PROBE can't import \(file.lastPathComponent)"); return }
+        let link = UUID()
+        m.mutate { p in
+            p.clips = [Clip(trackID: p.videoTracks[0].id, kind: .video, assetID: a.id, start: 0, duration: a.duration, linkID: link),
+                       Clip(trackID: p.audioTracks[0].id, kind: .audio, assetID: a.id, start: 0, duration: a.duration, linkID: link)]
+        }
+        let wasLoop = m.loop
+        m.loop = false
+        /// Plays on for a while as the viewer does: the playhead at each tick, and the furthest the sound was from the picture.
+        func run(_ seconds: Double) async -> (ticks: [(at: Double, head: Double)], off: Double, frames: Int) {
+            // (Never measured counts as far off.)
+            var ticks: [(at: Double, head: Double)] = [], off = 0.0, frames = 0, measured = 0
+            let t0 = CACurrentMediaTime()
+            while CACurrentMediaTime() - t0 < seconds {
+                m.tick()
+                if m.engine.pullFrame() != nil { frames += 1 }
+                ticks.append((CACurrentMediaTime() - t0, m.playhead))
+                if CACurrentMediaTime() - t0 > 0.6, let o = m.engine.soundOffset, o.isFinite { off = max(off, abs(o)); measured += 1 }
+                try? await Task.sleep(nanoseconds: 12_000_000)
+            }
+            return (ticks, measured > 20 ? off : 9, frames)
+        }
+        func pace(_ t: [(at: Double, head: Double)]) -> Double {
+            guard let a = t.first(where: { $0.at > 0.6 }), let b = t.last, b.at > a.at else { return 0 }
+            return (b.head - a.head) / (b.at - a.at)
+        }
+        func back(_ t: [(at: Double, head: Double)]) -> Int { zip(t, t.dropFirst()).filter { $1.head < $0.head - 0.001 }.count }
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        for speed in EditorModel.playbackSpeeds {
+            m.loop = false
+            m.setPlaybackSpeed(speed)
+            m.seek(to: 0.5)
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            m.togglePlay()
+            let plain = await run(2.5)
+            // An edit to the timeline while it plays: what's playing now carries on without a jump.
+            let from = m.playhead
+            m.mutate { p in
+                if let i = p.clips.firstIndex(where: { $0.kind == .video }) { p.clips[i].duration -= 0.5 }
+                if let i = p.clips.firstIndex(where: { $0.kind == .audio }) { p.clips[i].duration -= 0.5 }
+            }
+            let edited = await run(1.5)
+            m.pause()
+            m.undo()
+            // A second of it on Loop.
+            m.mutate { $0.inPoint = 1; $0.outPoint = 2 }
+            m.loop = true
+            m.seek(to: 1)
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            m.togglePlay()
+            let looped = await run(4)
+            m.pause()
+            m.undo()
+            let rounds = back(looped.ticks), want = 4 * Double(speed)
+            let pass = abs(pace(plain.ticks) - Double(speed)) < 0.04 && plain.off < 0.06 && back(plain.ticks) == 0
+                && back(edited.ticks) == 0 && abs(pace(edited.ticks) - Double(speed)) < 0.12 && edited.ticks[0].head - from < 0.2
+                && edited.off < 0.06 * Double(max(1, speed)) && abs(Double(rounds) - want) <= 1.5 && looped.off < 0.12
+            log(String(format: "SPEED %@ %g×: went %.3f×, sound off %.2f ms, %d frames, %d back | edited %.3f×, off %.2f ms, %d back | loop %d rounds (about %.0f), off %.2f ms",
+                       pass ? "OK" : "FAIL", speed, pace(plain.ticks), plain.off * 1000, plain.frames, back(plain.ticks),
+                       pace(edited.ticks), edited.off * 1000, back(edited.ticks), rounds, want, looped.off * 1000))
+        }
+        // Changing speed while it plays carries on from the same place.
+        m.loop = false
+        m.setPlaybackSpeed(1)
+        m.seek(to: 0.5)
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        m.togglePlay()
+        var steps: [String] = [], good = true
+        for speed in [Float(1.5), 2, 0.5, 1] {
+            _ = await run(0.7)
+            let was = m.playhead
+            m.setPlaybackSpeed(speed)
+            let r = await run(1)
+            let jump = (r.ticks.first?.head ?? 0) - was
+            good = good && abs(jump) < 0.1 && back(r.ticks) == 0 && abs(pace(r.ticks) - Double(speed)) < 0.1
+            steps.append(String(format: "%g× jump %.0f ms, went %.2f×", speed, jump * 1000, pace(r.ticks)))
+        }
+        m.pause()
+        m.setPlaybackSpeed(2)
+        m.load(Project(), url: nil)
+        good = good && m.playbackSpeed == 1 && m.engine.playbackRate == 1
+        log("SPEED CHANGE \(good ? "OK" : "FAIL") " + steps.joined(separator: " | "))
+        m.loop = wasLoop
+    }
+
+    static func playProbe(_ file: URL) async {
+        await BaseVideo.load()
+        let m = EditorModel()
+        var p = Project()
+        p.width = 1920; p.height = 1080; p.fps = 30
+        p.settingsLocked = true
+        m.load(p, url: nil)
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        let got: [MediaAsset] = await withCheckedContinuation { c in m.importFiles([file], offerMatch: false) { c.resume(returning: $0) } }
+        guard let a = got.first else { log("PLAY PROBE can't import \(file.lastPathComponent)"); return }
+        let link = UUID()
+        m.mutate { p in
+            p.clips = [Clip(trackID: p.videoTracks[0].id, kind: .video, assetID: a.id, start: 0, duration: a.duration, linkID: link),
+                       Clip(trackID: p.audioTracks[0].id, kind: .audio, assetID: a.id, start: 0, duration: a.duration, linkID: link)]
+        }
+        let wasLoop = m.loop
+        m.loop = false
+        /// Plays on as the viewer does: when the playhead first moved, the gaps between new frames, and steps backwards.
+        func run(_ seconds: Double) async -> (start: Double, gaps: [Double], back: Int) {
+            let t0 = CACurrentMediaTime(), from = m.playhead
+            var start = 0.0, gaps: [Double] = [], last = 0.0, back = 0, head = from
+            while CACurrentMediaTime() - t0 < seconds {
+                m.tick()
+                let now = CACurrentMediaTime()
+                if start == 0, m.playhead > from + 0.001 { start = now - t0 - (m.playhead - from) }
+                if m.playhead < head - 0.001 { back += 1 }
+                head = m.playhead
+                if m.engine.pullFrame() != nil { if last > 0 { gaps.append(now - last) }; last = now }
+                try? await Task.sleep(nanoseconds: 4_000_000)
+            }
+            return (start, gaps, back)
+        }
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        func middle(_ x: [Double]) -> Double { x.isEmpty ? -1 : x.sorted()[x.count / 2] * 1000 }
+        // Play pressed after a rest, and right after moving the playhead.
+        for (name, rest) in [("rested", UInt64(500_000_000)), ("right after a seek", 0)] {
+            var starts: [Double] = [], gaps: [Double] = [], back = 0
+            for k in 0..<10 {
+                m.seek(to: 0.5 + Double(k))
+                try? await Task.sleep(nanoseconds: rest)
+                m.togglePlay()
+                let r = await run(1)
+                m.pause()
+                starts.append(r.start); gaps += r.gaps.dropFirst(2); back += r.back
+            }
+            log(String(format: "PLAY %@: starts in %.0f ms (slowest %.0f), frames every %.1f ms (longest gap %.0f, %d over 50), %d back",
+                       name, middle(starts), (starts.max() ?? 0) * 1000, middle(gaps), (gaps.max() ?? 0) * 1000, gaps.filter { $0 > 0.05 }.count, back))
+        }
+        m.seek(to: 0.5)
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        m.togglePlay()
+        var gaps: [Double] = [], back = 0
+        for _ in 0..<5 {
+            m.mutate { p in for i in p.clips.indices { p.clips[i].duration -= 0.2 } }
+            let r = await run(1.2)
+            gaps += r.gaps; back += r.back
+        }
+        m.pause()
+        log(String(format: "PLAY edits: longest gap %.0f ms, %d over 50, %d back", (gaps.max() ?? 0) * 1000, gaps.filter { $0 > 0.05 }.count, back))
+        m.mutate { $0.inPoint = 1; $0.outPoint = 2 }
+        m.loop = true
+        m.seek(to: 1)
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        m.togglePlay()
+        let l = await run(8.5)
+        m.pause()
+        m.loop = wasLoop
+        log(String(format: "PLAY loop: %d rounds in 8.5 s, longest gap %.0f ms, %d over 50", l.back, (l.gaps.max() ?? 0) * 1000, l.gaps.filter { $0 > 0.05 }.count))
     }
 
     static func loopProbe(_ file: URL) async {
@@ -1131,6 +1347,105 @@ enum SelfTest {
             ok = ok && pass
         }
         testSpeedPitch()
+        // A file with several recordings: each clip plays the one picked for it, forwards and backwards.
+        func testRecordings() async {
+            let url = outDir.appendingPathComponent("recordings.mov")
+            let tones = [300.0, 700, 1500]
+            guard Self.writeTones(tones, to: url), let file = await media.importFile(url), let rt = media.runtimes[file.id] else {
+                log("RECORDINGS FAIL (no file)"); ok = false; return
+            }
+            func heard(_ change: (inout Clip) -> Void) async -> Double {
+                var p = Project()
+                p.assets = [file]
+                var c = Clip(trackID: p.audioTracks[0].id, kind: .audio, assetID: file.id, start: 0, duration: 1.5, sourceStart: 0.2)
+                change(&c)
+                p.clips = [c]
+                await media.prepareReversedAudio(for: p)
+                guard let built = CompositionBuilder.build(project: p, media: media, renderSize: CGSize(width: 16, height: 16), includeVideo: false, includeAudio: true),
+                      let track = built.composition.tracks(withMediaType: .audio).first(where: { !$0.segments.isEmpty }),
+                      let reader = try? AVAssetReader(asset: built.composition) else { return 0 }
+                let out = AVAssetReaderTrackOutput(track: track, outputSettings: [
+                    AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48000, AVNumberOfChannelsKey: 1,
+                    AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false])
+                reader.add(out)
+                guard reader.startReading() else { return 0 }
+                var s: [Int16] = []
+                while let b = out.copyNextSampleBuffer(), let block = CMSampleBufferGetDataBuffer(b) {
+                    var part = [Int16](repeating: 0, count: CMBlockBufferGetDataLength(block) / 2)
+                    CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: part.count * 2, destination: &part)
+                    s += part
+                }
+                guard s.count > 48000 else { return 0 }
+                let middle = Array(s[12000..<36000])
+                return Double(zip(middle, middle.dropFirst()).filter { $0 < 0 && $1 >= 0 }.count) * 2
+            }
+            var got: [Double] = []
+            for n in [nil, 1, 2, 9] as [Int?] { got.append(await heard { $0.recording = n }) }
+            for n in [nil, 2] as [Int?] { got.append(await heard { $0.recording = n; $0.reversed = true }) }
+            let want = [300.0, 700, 1500, 300, 300, 1500]
+            let right = zip(got, want).allSatisfy { abs($0 - $1) < 12 }
+            // Its own waveform, transcript and saved files, and a project that never picked one is as it was.
+            var one = Clip(trackID: UUID(), kind: .audio, assetID: file.id, start: 0, duration: 1); let plain = one
+            one.recording = 1
+            _ = media.waveform(one)
+            for _ in 0..<60 where media.waveform(one) == nil { try? await Task.sleep(nanoseconds: 50_000_000) }
+            let apart = media.waveform(one) != nil && media.soundURL(one) != media.soundURL(plain) && media.soundURL(plain) == rt.asset.url
+                && ReverseAudio.cacheName(for: media.soundURL(one)!) == ReverseAudio.cacheName(for: rt.asset.url) + "-r1"
+            let back = (try? JSONDecoder().decode(Clip.self, from: JSONEncoder().encode(one)))?.recording == 1
+            // Closing the file lets all of them go.
+            let other = one.soundID!
+            media.forget(file.id)
+            let pass = rt.recordings.count == 3 && right && apart && back && media.runtimes[other] == nil
+            log("RECORDINGS \(pass ? "OK" : "FAIL") count=\(rt.recordings.count) heard=\(got) apart=\(apart) saved=\(back)")
+            ok = ok && pass
+        }
+        await testRecordings()
+        // The playback bar: at every width what's left fits, more goes as it narrows, and at its narrowest the time, Play
+        // and Full Screen still have room.
+        do {
+            var pass = true
+            for speed in [false, true] {
+                let parts = TransportFit.Part.allCases.filter { $0 != .speed || speed }
+                var last = 0
+                for w in stride(from: 1000.0, through: 288, by: -1) {
+                    let out = TransportFit.hidden(width: w, time: 140, total: 100, zoom: 50, scopes: true, speed: speed)
+                    let gone = speed ? out : out.subtracting([.speed])
+                    pass = pass && TransportFit.needed(without: out, time: 140, total: 100, zoom: 50) <= w && gone.count >= last
+                        && gone == Set(parts.prefix(gone.count))
+                    last = gone.count
+                }
+                pass = pass && last == parts.count
+                    && TransportFit.needed(without: speed ? [] : [.speed], time: 140, total: 100, zoom: 50) <= 1000
+            }
+            log("PLAYBACK BAR \(pass ? "OK" : "FAIL")")
+            ok = ok && pass
+        }
+        // A new tab is laid out before it's first drawn: once the timeline reports its size, nothing moves.
+        func testNewTabStill() {
+            var pass = true
+            for loaded in [false, true] {
+                for size in [CGSize(width: 1500, height: 360), CGSize(width: 1100, height: 240), CGSize(width: 2200, height: 620)] {
+                    let front = EditorModel(), tab = EditorModel()
+                    front.timelineSized(size)
+                    if loaded { tab.load(project, url: nil) }
+                    tab.takeTimelineSize(from: front)
+                    func now() -> [CGFloat] { [tab.view.pps, tab.view.scrollX, tab.view.scrollY, tab.view.rowHeight, tab.view.viewWidth, tab.view.viewHeight] }
+                    let first = now()
+                    tab.timelineSized(.zero)
+                    tab.timelineSized(size)
+                    // The same as a tab that only learns its size once it's on screen.
+                    let plain = EditorModel()
+                    if loaded { plain.load(project, url: nil) }
+                    plain.timelineSized(size)
+                    let same = first == now() && plain.view.scrollY == tab.view.scrollY && plain.view.rowHeight == tab.view.rowHeight && plain.view.pps == tab.view.pps
+                    if !same { log("NEW TAB moved at \(size): \(first) -> \(now())") }
+                    pass = pass && same
+                }
+            }
+            log("NEW TAB STILL \(pass ? "OK" : "FAIL")")
+            ok = ok && pass
+        }
+        testNewTabStill()
         // Zoom/scroll limits: whatever is asked for, the state must stay inside the bars and be stable.
         func testViewLimits() {
             let m = EditorModel()
@@ -4366,7 +4681,7 @@ enum SelfTest {
                 var ta = Clip(trackID: sa1, kind: .audio, assetID: talk.id, start: 0, duration: 10); ta.linkID = link
                 var broll = Clip(trackID: sv1, kind: .video, assetID: a.id, start: 10, duration: 3); broll.linkID = UUID()
                 sp.clips = [tv, ta, broll]
-                let cutPlan = LocalSpeech.plan(project: sp, only: nil) { $0 == talk.id ? said : Transcript(words: [], language: "") }
+                let cutPlan = LocalSpeech.plan(project: sp, only: nil) { $0.assetID == talk.id ? said : Transcript(words: [], language: "") }
                 var sq = cutPlan.plan?.base ?? sp
                 for task in cutPlan.plan?.tasks ?? [] { task.edit.apply(&sq, 1) }
                 let vids = sq.clips.filter { $0.trackID == sv1 }.sorted { $0.start < $1.start }
@@ -4506,7 +4821,7 @@ enum SelfTest {
             let said: [(String, Double, Double)] = [("hello", 0.2, 0.5), ("so", 1.1, 1.3), ("here's", 1.35, 1.6), ("the", 1.62, 1.7),
                                                     ("thing.", 1.72, 2.0), ("we", 2.8, 2.95), ("made", 3.0, 3.3), ("it", 3.35, 3.5), ("again", 4.5, 4.8)]
             let script = Transcript(words: said.map { Transcript.Word(start: $0.1, end: $0.2, text: $0.0) }, language: "en")
-            let heard: (MediaAsset) -> Transcript? = { _ in script }
+            let heard: (Clip) -> Transcript? = { _ in script }
             // Captioning the video means its sound.
             let targets = p.captionTargets([cv.id])
             let picksSound = targets == [ca.id]

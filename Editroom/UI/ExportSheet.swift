@@ -295,6 +295,9 @@ struct ExportSheet: View {
             VStack(alignment: .leading, spacing: 6) {
                 xmlSummaryLine("film", "\(p.videoTracks.count) video tracks · \(vClips) clips")
                 xmlSummaryLine("waveform", "\(p.audioTracks.count) audio tracks · \(aClips) clips")
+                if p.clips.contains(where: { $0.recording != nil }) {
+                    xmlSummaryLine("exclamationmark.triangle", "Recording choices aren't included: pick them again in the other app")
+                }
                 xmlSummaryLine("slider.horizontal.3", "Cuts, transforms, speed, dissolves, audio levels\(markers > 0 ? ", \(markers) markers" : "")")
             }
             Spacer(minLength: 0)

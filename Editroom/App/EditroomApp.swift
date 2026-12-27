@@ -350,6 +350,13 @@ struct EditroomApp: App {
                 Toggle("Skimming", isOn: bind(\.skimming)).keyboardShortcut(keys.menu(.skimming))
                 Toggle("Audio Scrubbing", isOn: bind(\.audioScrub)).keyboardShortcut(keys.menu(.audioScrubbing))
                 Toggle("Video Scopes", isOn: bind(\.showScopes))
+                Toggle("Loop Playback", isOn: bind(\.loop)).keyboardShortcut(keys.menu(.loop))
+                Menu("Playback Speed") {
+                    ForEach(EditorModel.playbackSpeeds, id: \.self) { speed in
+                        Toggle(speed == 1 ? "1× (Normal)" : EditorModel.speedLabel(speed),
+                               isOn: Binding(get: { model.playbackSpeed == speed }, set: { _ in model.setPlaybackSpeed(speed) }))
+                    }
+                }
             }
             CommandGroup(before: .windowArrangement) {
                 Button("Show Previous Tab") { workspace.selectPrevious() }.keyboardShortcut(keys.menu(.previousTab))

@@ -324,13 +324,13 @@ enum CompositionBuilder {
                 let duckLow = dbToLinear(track.duckDB)
                 for clip in clips {
                     guard clip.speedRange.hi <= 32, clip.speedRange.lo >= 1.0 / 32,
-                          let id = clip.assetID, let rt = media.runtimes[id], var src = rt.audioTrack else { continue }
+                          let id = media.soundID(clip), let rt = media.runtimes[id], var src = rt.audioTrack else { continue }
                     var clip = clip
                     var sourceRange = rt.audioRange
                     if clip.playsBackwards {
                         // The reversed sound runs from the end of the file's sound; line it up with the
                         // file's length, which a reversed clip's source time is measured from.
-                        guard let r = media.reversedAudio(id), let length = project.asset(id)?.duration else { hasher.combine(-1); continue }
+                        guard let r = media.reversedAudio(id), let length = project.asset(clip.assetID)?.duration else { hasher.combine(-1); continue }
                         clip.sourceStart += r.range.duration.seconds - length
                         clip.ramp = clip.ramp?.shifted(by: r.range.duration.seconds - length)
                         src = r.track
@@ -473,7 +473,7 @@ enum CompositionBuilder {
         // Captions: read from what's said in the captioned clips, unless the caption track is hidden.
         var captions: [CaptionLayer] = []
         if includeVideo, let track = project.captions, !track.hidden {
-            captions = CaptionRenderer.layers(CaptionLayout.blocks(project) { media.transcript($0.id) }, style: track.style)
+            captions = CaptionRenderer.layers(CaptionLayout.blocks(project) { media.transcript($0) }, style: track.style)
         }
         let fullInstruction = TimelineInstruction(timeRange: range, layers: layers, trackIDs: requiredTracks, canvas: canvas, offset: offset,
                                                   captions: captions, upscale: upscale && !hdr, hdr: hdr)
@@ -565,7 +565,7 @@ enum CompositionBuilder {
         hasher.combine(clip.assetID)
         // The file the item has open: reloaded from disk (a rotated copy saved over it), it's a new one, so the
         // player builds afresh instead of keeping what it made from the old file.
-        if let id = clip.assetID, let rt = media.runtimes[id] { hasher.combine(ObjectIdentifier(rt)) }
+        if let id = media.soundID(clip), let rt = media.runtimes[id] { hasher.combine(ObjectIdentifier(rt)) }
         hasher.combine(clip.start)
         hasher.combine(clip.duration)
         hasher.combine(clip.sourceStart)
