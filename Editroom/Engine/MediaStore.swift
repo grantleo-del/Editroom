@@ -7,6 +7,11 @@ import Accelerate
 /// Loaded AVFoundation objects for one imported file.
 final class MediaRuntime: @unchecked Sendable {
     let asset: AVURLAsset
+    /// Where the picture is read from: the file, or `BrokenStart`'s view of it for one that starts mid-stream.
+    /// Kept here, as a track whose asset has been let go can't be read.
+    private(set) var pictureAsset: AVAsset
+    /// When a file that starts mid-stream first has a picture that can be shown.
+    private var firstPicture: CMTime?
     var videoTrack: AVAssetTrack?
     var audioTrack: AVAssetTrack?
     var videoRange = CMTimeRange.zero
@@ -31,14 +36,14 @@ final class MediaRuntime: @unchecked Sendable {
     var enhancedAudio: [(asset: AVURLAsset, track: AVAssetTrack, range: CMTimeRange)]?
     /// Frames for playing the picture backwards.
     lazy var reverseFrames: ReverseFrames? = videoTrack.map {
-        ReverseFrames(asset: asset, track: $0, naturalSize: naturalSize, tenBit: !sourceColor.isStandard,
+        ReverseFrames(asset: pictureAsset, track: $0, naturalSize: naturalSize, tenBit: !sourceColor.isStandard,
                       readSettings: sourceColor.readSettings)
     }
     /// HDR clips' frames kept in HDR (HLG, Rec.2020), for an HDR project playing them backwards. PQ is
     /// converted to HLG as it's read, so an HDR project has one kind of HDR.
     lazy var hdrFrames: ReverseFrames? = videoTrack.flatMap { track in
         sourceColor == .hlg || sourceColor == .pq
-            ? ReverseFrames(asset: asset, track: track, naturalSize: naturalSize, tenBit: true, readSettings: SourceColor.hlgReadSettings)
+            ? ReverseFrames(asset: pictureAsset, track: track, naturalSize: naturalSize, tenBit: true, readSettings: SourceColor.hlgReadSettings)
             : nil
     }
     var generator: FrameGrabber?
@@ -50,7 +55,17 @@ final class MediaRuntime: @unchecked Sendable {
     lazy var viewerGenerator: FrameGrabber = makeGenerator(maximumSize: CGSize(width: 1920, height: 1920), tolerance: .zero)
     lazy var secondViewerGenerator: FrameGrabber = makeGenerator(maximumSize: CGSize(width: 1920, height: 1920), tolerance: .zero)
 
-    init(asset: AVURLAsset) { self.asset = asset }
+    init(asset: AVURLAsset) {
+        self.asset = asset
+        pictureAsset = asset
+    }
+
+    /// Reads the picture from `view`, which shows the same frames at the same times.
+    func readPicture(from view: BrokenStart.View) {
+        pictureAsset = view.asset
+        videoTrack = view.track
+        firstPicture = view.first
+    }
 
     /// One of several recordings in a file: a camera's own mic, a clip-on mic, a computer's sound.
     struct Recording {
@@ -64,6 +79,7 @@ final class MediaRuntime: @unchecked Sendable {
     /// Another of the file's recordings, as the sound of a file of its own.
     init(_ file: MediaRuntime, recording n: Int) {
         asset = file.asset
+        pictureAsset = file.asset
         recording = n
         let r = file.recordings[n]
         audioTrack = r.track
@@ -95,7 +111,7 @@ final class MediaRuntime: @unchecked Sendable {
     /// so library tiles, filmstrips and hover previews look like the timeline.
     func makeGenerator(maximumSize: CGSize, tolerance: CMTime? = nil, keepLog: Bool = false) -> FrameGrabber {
         if !sourceColor.isStandard, let track = videoTrack {
-            return ColorFrameGrabber(asset: asset, track: track, naturalSize: naturalSize, orientation: orientation,
+            return ColorFrameGrabber(asset: pictureAsset, track: track, naturalSize: naturalSize, orientation: orientation,
                                      color: keepLog && sourceColor.isLog ? .standard : sourceColor, maximumSize: maximumSize)
         }
         let gen = AVAssetImageGenerator(asset: asset)
@@ -105,6 +121,7 @@ final class MediaRuntime: @unchecked Sendable {
             gen.requestedTimeToleranceBefore = tolerance
             gen.requestedTimeToleranceAfter = tolerance
         }
+        if let firstPicture { return LateFrameGrabber(gen, from: firstPicture) }
         return gen
     }
 }
@@ -421,6 +438,9 @@ final class MediaStore: ObservableObject {
                 rt.orientation = orientation(for: tf)
                 rt.sourceColor = SourceColor.of(t)
                 rt.hasAlpha = t.hasMediaCharacteristic(.containsAlphaChannel)
+                if let view = await BrokenStart.repaired(asset, track: t, range: range, transform: tf) {
+                    rt.readPicture(from: view)
+                }
             } else if t.mediaType == .audio {
                 guard let (decodable, range, scale, formats) = try? await t.load(.isDecodable, .timeRange, .naturalTimeScale, .formatDescriptions),
                       decodable, range.duration.seconds > 0 else { continue }

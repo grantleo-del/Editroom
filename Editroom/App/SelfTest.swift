@@ -443,6 +443,41 @@ enum SelfTest {
         return writer.status == .completed
     }
 
+    /// Looping can reuse a full-frame buffer for a nearly matching clip. Its narrow
+    /// margins must show the lower track or black, never the previous picture.
+    private static func checkFittedEdges() -> Bool {
+        let canvas = CGSize(width: 1280, height: 720)
+        let frame = CGRect(origin: .zero, size: canvas)
+        let top = RenderLayer(clip: Clip(trackID: UUID(), kind: .video, start: 0, duration: 1), source: .track(1, .up))
+        let lower = RenderLayer(clip: Clip(trackID: UUID(), kind: .video, start: 0, duration: 1), source: .track(2, .up))
+        let blue = CIImage(color: CIColor(red: 0, green: 0, blue: 1)).cropped(to: frame)
+        let range = CMTimeRange(start: .zero, duration: CMTime(value: 1, timescale: 1))
+        func check(_ size: CGSize, overBlue: Bool, edges: [CGPoint]) -> Bool {
+            let instruction = TimelineInstruction(timeRange: range, layers: overBlue ? [lower, top] : [top],
+                                                  trackIDs: [], canvas: canvas)
+            let white = CIImage(color: .white).cropped(to: CGRect(origin: .zero, size: size))
+            var readLower = false
+            let image = TimelineCompositor.compose(instruction, at: 0, output: canvas) { index, _ in
+                if overBlue && index == 0 { readLower = true; return blue }
+                return white
+            }
+            guard image.extent == frame, readLower == (overBlue && !edges.isEmpty) else { return false }
+            func pixel(_ point: CGPoint) -> [UInt8] {
+                var rgba = [UInt8](repeating: 255, count: 4)
+                TimelineCompositor.context.render(image, toBitmap: &rgba, rowBytes: 4,
+                    bounds: CGRect(origin: point, size: CGSize(width: 1, height: 1)), format: .RGBA8, colorSpace: nil)
+                return rgba
+            }
+            let margin: [UInt8] = [0, 0, overBlue ? 255 : 0, 255]
+            return pixel(CGPoint(x: 640, y: 360)) == [255, 255, 255, 255] && edges.allSatisfy { pixel($0) == margin }
+        }
+        let wide = CGSize(width: 1282, height: 718)
+        let rows = [CGPoint(x: 640, y: 0), CGPoint(x: 640, y: 719)]
+        return check(wide, overBlue: false, edges: rows) && check(wide, overBlue: true, edges: rows)
+            && check(CGSize(width: 1276, height: 720), overBlue: true, edges: [CGPoint(x: 0, y: 360), CGPoint(x: 1279, y: 360)])
+            && check(canvas, overBlue: true, edges: [])
+    }
+
     /// #68: saved 29.97 cuts could select the incoming clip a tick before its track
     /// started. Check the exported picture, including a real one-frame gap and audio
     /// that ends on the same edit as the last video clip.
@@ -483,6 +518,40 @@ enum SelfTest {
         return reader.status == .completed && luma.count == 281 && luma[274] > 32
             && luma[275...278].allSatisfy { $0 > luma[274] + 40 }
             && luma[279] < 32 && abs(luma[280] - luma[274]) < 8
+    }
+
+    /// A copy of a file's first seconds of picture without its first frame, so it starts mid-stream.
+    static func writeBrokenStart(of asset: AVAsset, to url: URL) async -> Bool {
+        // Encoded here with a whole picture every ten frames, whatever the original is.
+        let plain = url.deletingPathExtension().appendingPathExtension("plain.mov")
+        func copy(_ from: AVAsset, to: URL, decode: Bool) async -> Bool {
+            try? FileManager.default.removeItem(at: to)
+            guard let track = try? await from.loadTracks(withMediaType: .video).first,
+                  let format = try? await track.load(.formatDescriptions).first,
+                  let reader = try? AVAssetReader(asset: from), let writer = try? AVAssetWriter(outputURL: to, fileType: .mov) else { return false }
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: decode ? [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange] : nil)
+            let input = AVAssetWriterInput(mediaType: .video, outputSettings: decode ? [
+                AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 320, AVVideoHeightKey: 180,
+                AVVideoCompressionPropertiesKey: [AVVideoMaxKeyFrameIntervalKey: 10, AVVideoAllowFrameReorderingKey: false],
+            ] : nil, sourceFormatHint: decode ? nil : format)
+            reader.timeRange = CMTimeRange(start: .zero, duration: CMTime(value: 2, timescale: 1))
+            reader.add(output)
+            writer.add(input)
+            guard reader.startReading(), writer.startWriting() else { return false }
+            var skip = !decode, begun = false
+            while let sample = output.copyNextSampleBuffer() {
+                guard CMSampleBufferGetNumSamples(sample) > 0 else { continue }
+                if skip { skip = false; continue }
+                if !begun { writer.startSession(atSourceTime: sample.presentationTimeStamp); begun = true }
+                while !input.isReadyForMoreMediaData, writer.status == .writing { try? await Task.sleep(nanoseconds: 2_000_000) }
+                guard input.append(sample) else { return false }
+            }
+            input.markAsFinished()
+            await writer.finishWriting()
+            return writer.status == .completed
+        }
+        guard await copy(asset, to: plain, decode: true) else { return false }
+        return await copy(AVURLAsset(url: plain), to: url, decode: false)
     }
 
     /// A 2-second sound file with one recording per tone.
@@ -1400,6 +1469,36 @@ enum SelfTest {
             ok = ok && pass
         }
         await testRecordings()
+        // A file that starts mid-stream (a dashcam's): its first thumbnail, its picture forwards and backwards, and an
+        // export from its very start all work, at the file's own times. A file that starts as it should is left alone.
+        func testBrokenStart() async {
+            let url = outDir.appendingPathComponent("broken-start.mov")
+            guard await Self.writeBrokenStart(of: media.runtimes[video.id]!.asset, to: url),
+                  let file = await media.importFile(url), let rt = media.runtimes[file.id] else {
+                log("BROKEN START FAIL (no file)"); ok = false; return
+            }
+            let fixed = rt.pictureAsset !== rt.asset && media.runtimes[video.id].map { $0.pictureAsset === $0.asset } == true
+            let same = abs((rt.videoTrack?.timeRange.end.seconds ?? 0) - file.duration) < 0.01
+            let first: CGImage? = await withCheckedContinuation { cont in
+                rt.makeGenerator(maximumSize: CGSize(width: 320, height: 120), tolerance: CMTime(value: 1, timescale: 4))
+                    .generateCGImageAsynchronously(for: .zero) { cg, _, _ in cont.resume(returning: cg) }
+            }
+            var p = Project()
+            p.assets = [file]
+            p.width = 320; p.height = 180
+            let c = Clip(trackID: p.videoTracks[0].id, kind: .video, assetID: file.id, start: 0, duration: min(1.5, file.duration))
+            p.clips = [c]
+            let out = outDir.appendingPathComponent("broken-start-export.mp4")
+            let forwards = fixed ? await export(p, media, ExportSettings(), to: out) : false
+            let length = (try? await AVURLAsset(url: out).load(.duration).seconds) ?? 0
+            p.clips[0].reversed = true
+            p.clips[0].sourceStart = 0
+            let backwards = fixed ? await export(p, media, ExportSettings(), to: outDir.appendingPathComponent("broken-start-reversed.mp4")) : false
+            let pass = fixed && same && first != nil && forwards && abs(length - c.duration) < 0.05 && backwards
+            log("BROKEN START \(pass ? "OK" : "FAIL") fixed=\(fixed) same=\(same) thumbnail=\(first != nil) export=\(forwards) (\(String(format: "%.2f", length)) s) reversed=\(backwards)")
+            ok = ok && pass
+        }
+        await testBrokenStart()
         // The playback bar: at every width what's left fits, more goes as it narrows, and at its narrowest the time, Play
         // and Full Screen still have room.
         do {
@@ -5011,6 +5110,9 @@ enum SelfTest {
         }
         testLogLook()
         ok = captionStyle() && ok
+        let edgesOK = checkFittedEdges()
+        log("FITTED EDGES \(edgesOK ? "OK" : "FAIL")")
+        ok = edgesOK && ok
         let cutsOK = await checkFractionalCuts(outDir, media: media, audio: video)
         log("FRACTIONAL CUTS \(cutsOK ? "OK" : "FAIL")")
         ok = cutsOK && ok
