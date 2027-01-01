@@ -433,7 +433,6 @@ final class MediaStore: ObservableObject {
             // nearest keyframe, and in a file with few of them every tile showed the same picture.
             let gen = rt.makeGenerator(maximumSize: CGSize(width: 320, height: 120), tolerance: CMTime(value: 1, timescale: 4))
             rt.generator = gen
-            makePoster(asset, rt)
             tagURLs[asset.id] = rt.asset.url
             if rt.sourceColor.isStandard { scrubCache.register(asset.id, url: rt.asset.url, duration: asset.duration) }
             // The background work (all of it reading the file) waits a moment, so the poster and the
@@ -521,23 +520,47 @@ final class MediaStore: ObservableObject {
 
     // MARK: Posters & stills
 
-    /// The Media tile's picture. A frame that doesn't come (the file busy, a slow drive) is asked for
-    /// again a few times, a little later each time, rather than leaving the tile blank.
-    private func makePoster(_ asset: MediaAsset, _ rt: MediaRuntime, attempt: Int = 0) {
-        let gen = rt.makeGenerator(maximumSize: CGSize(width: 480, height: 480))
-        let t = CMTime(seconds: min(1, asset.duration * 0.1), preferredTimescale: 600)
-        let id = asset.id
-        gen.generateCGImageAsynchronously(for: t) { [weak self] cg, _, _ in
-            Task { @MainActor in
-                guard let self, self.runtimes[id] === rt else { return }
-                if let cg {
-                    self.posters[id] = NSImage(cgImage: cg, size: .zero)
-                } else if attempt < 5 {
-                    try? await Task.sleep(nanoseconds: UInt64(0.5 * pow(2, Double(attempt)) * 1e9))
-                    self.makePoster(asset, rt, attempt: attempt + 1)
-                }
+    /// A replacement or a newly playable copy restarts the visible tile's task.
+    struct PosterRequest: Equatable {
+        let id: UUID
+        let stamp: FileStamp?
+        let path: String
+        let deferred: Bool
+    }
+
+    func posterRequest(_ asset: MediaAsset) -> PosterRequest? {
+        guard asset.kind == .video, runtimes[asset.id] != nil || deferred.contains(asset.id) else { return nil }
+        return PosterRequest(id: asset.id, stamp: stamps[asset.id], path: asset.path, deferred: asset.needsConversion == true)
+    }
+
+    /// Only the visible tile retains a deferred poster. Playable videos also supply Magic's drag image.
+    func loadPoster(_ request: PosterRequest, duration: Double) async -> NSImage? {
+        let id = request.id
+        if let poster = posters[id] { return poster }
+        let seconds = min(1, duration * 0.1)
+        if request.deferred {
+            guard deferred.contains(id),
+                  let cg = await LinkedPoster.shared.image(for: URL(fileURLWithPath: request.path), at: seconds),
+                  !Task.isCancelled, deferred.contains(id), stamps[id] == request.stamp else { return nil }
+            return NSImage(cgImage: cg, size: .zero)
+        }
+        guard let rt = runtimes[id] else { return nil }
+        let t = CMTime(seconds: seconds, preferredTimescale: 600)
+        // A slow drive can briefly fail to supply a frame. Retry only while still visible.
+        for delay in [0, 500, 1000, 2000, 4000, 8000] {
+            if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
+            guard !Task.isCancelled, runtimes[id] === rt else { return nil }
+            let gen = rt.makeGenerator(maximumSize: CGSize(width: 480, height: 480))
+            let cg: CGImage? = await withCheckedContinuation { reply in
+                gen.generateCGImageAsynchronously(for: t) { cg, _, _ in reply.resume(returning: cg) }
+            }
+            if let cg, !Task.isCancelled, runtimes[id] === rt {
+                let poster = NSImage(cgImage: cg, size: .zero)
+                posters[id] = poster
+                return poster
             }
         }
+        return nil
     }
 
     private func loadStill(_ asset: MediaAsset) {
@@ -904,6 +927,48 @@ enum WaveformReader {
     }
 }
 
+/// The bundled ffmpeg only writes MOV. Decode one small frame, let AVFoundation read
+/// it, and keep just a JPEG in the disposable cache, never in Converted or the project.
+private actor LinkedPoster {
+    static let shared = LinkedPoster()
+    private var available = 2
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    func image(for source: URL, at seconds: Double) async -> CGImage? {
+        if available > 0 { available -= 1 }
+        else { await withCheckedContinuation { waiting.append($0) } }
+        defer {
+            if waiting.isEmpty { available += 1 }
+            else { waiting.removeFirst().resume() }
+        }
+        guard !Task.isCancelled else { return nil }
+        let fm = FileManager.default
+        let folder = URL.cachesDirectory.appending(path: "Editroom/Posters", directoryHint: .isDirectory)
+        let jpeg = folder.appendingPathComponent(ReverseAudio.cacheName(for: source) + ".jpg")
+        if let file = CGImageSourceCreateWithURL(jpeg as CFURL, nil),
+           let image = CGImageSourceCreateImageAtIndex(file, 0, nil) { return image }
+
+        guard let binary = FFmpeg.binary, !Task.isCancelled else { return nil }
+        let movie = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
+        defer { try? fm.removeItem(at: movie) }
+        let args = ["-ss", String(seconds), "-i", source.path, "-map", "0:V:0", "-an", "-frames:v", "1",
+                    "-map_metadata", "-1", "-map_chapters", "-1",
+                    "-vf", "scale=320:320:force_original_aspect_ratio=decrease:force_divisible_by=2",
+                    "-pix_fmt", "yuv420p", "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-q:v", "65", movie.path]
+        guard await FFmpeg.run(binary, args), !Task.isCancelled else { return nil }
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: movie))
+        generator.appliesPreferredTrackTransform = true
+        guard let (image, _) = try? await generator.image(at: .zero), !Task.isCancelled else { return nil }
+        try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let data = NSMutableData()
+        if let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) {
+            CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)
+            if CGImageDestinationFinalize(dest) { try? (data as Data).write(to: jpeg, options: .atomic) }
+        }
+        return image
+    }
+}
+
 // MARK: - ffmpeg fallback
 
 enum FFmpeg {
@@ -1047,15 +1112,23 @@ enum FFmpeg {
         return true
     }
 
-    private static func run(_ bin: String, _ args: [String]) async -> Bool {
-        await withCheckedContinuation { cont in
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: bin)
-            p.arguments = ["-hide_banner", "-loglevel", "error", "-nostdin"] + args
-            p.standardOutput = FileHandle.nullDevice
-            p.standardError = FileHandle.nullDevice
-            p.terminationHandler = { cont.resume(returning: $0.terminationStatus == 0) }
-            do { try p.run() } catch { cont.resume(returning: false) }
+    fileprivate static func run(_ bin: String, _ args: [String]) async -> Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: bin)
+        p.arguments = ["-hide_banner", "-loglevel", "error", "-nostdin"] + args
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                guard !Task.isCancelled else { return cont.resume(returning: false) }
+                p.terminationHandler = { cont.resume(returning: $0.terminationStatus == 0) }
+                do {
+                    try p.run()
+                    if Task.isCancelled, p.isRunning { p.terminate() }
+                } catch { cont.resume(returning: false) }
+            }
+        } onCancel: {
+            if p.isRunning { p.terminate() }
         }
     }
 }
