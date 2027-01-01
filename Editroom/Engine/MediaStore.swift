@@ -182,7 +182,20 @@ final class MediaStore: ObservableObject {
 
     // MARK: Import
 
-    /// Probes a file and returns a library asset, converting through ffmpeg when AVFoundation can't read it.
+    /// Online originals that still need a playable copy. These have metadata but no runtime yet.
+    private(set) var deferred = Set<UUID>()
+
+    private func rememberOriginal(_ asset: MediaAsset) {
+        guard let stamp = FileStamp(asset.path) else {
+            deferred.remove(asset.id)
+            stamps[asset.id] = nil
+            return
+        }
+        stamps[asset.id] = stamp
+        deferred.insert(asset.id)
+    }
+
+    /// Adding media to the library never writes a converted copy.
     /// Pass `replacing` to point an existing library item at a new file: it keeps its identity and
     /// name, so every clip made from it follows. The new file must be the same kind of media.
     func importFile(_ url: URL, replacing old: MediaAsset? = nil) async -> MediaAsset? {
@@ -197,21 +210,25 @@ final class MediaStore: ObservableObject {
             guard w > 0, h > 0 else { return nil }
             if let old, old.kind != .image { return nil }
             let asset = MediaAsset(id: id, path: url.path, name: name, kind: .image, duration: 0, width: w, height: h, fps: 0, hasAudio: false)
-            forget(id)
+            if old != nil { forget(id) }
             loadStill(asset)
             return asset
         }
 
-        var playable: String?
-        var probed = await Self.probe(url)
-        if probed == nil, let converted = await FFmpeg.makePlayable(url) {
-            probed = await Self.probe(converted)
-            playable = converted.path
+        guard let (rt, info) = await Self.probe(url) else {
+            guard let info = await FFmpeg.metadata(url) else { return nil }
+            let kind: MediaKind = info.width > 0 ? .video : .audio
+            if let old, old.kind != kind { return nil }
+            let asset = MediaAsset(id: id, path: url.path, needsConversion: true, name: name, kind: kind,
+                                   duration: info.duration, width: info.width, height: info.height,
+                                   fps: info.fps, hasAudio: info.hasAudio)
+            if old != nil { forget(id) }
+            rememberOriginal(asset)
+            return asset
         }
-        guard let (rt, info) = probed else { return nil }
         if let old, old.kind != (rt.videoTrack != nil ? .video : .audio) { return nil }
-        forget(id)
-        let asset = MediaAsset(id: id, path: url.path, playablePath: playable, name: name,
+        if old != nil { forget(id) }
+        let asset = MediaAsset(id: id, path: url.path, name: name,
                                kind: rt.videoTrack != nil ? .video : .audio,
                                duration: info.duration, width: info.width, height: info.height,
                                fps: info.fps, hasAudio: rt.audioTrack != nil)
@@ -219,9 +236,28 @@ final class MediaStore: ObservableObject {
         return asset
     }
 
-    /// Re-attaches runtimes for assets coming from a saved project. When a converted copy has gone
-    /// but its original is still there, the original is converted again; the new copies' paths are
-    /// returned by asset id so the project can be updated.
+    /// Only for timeline sources. Recheck the original after the asynchronous conversion so a
+    /// relink or replacement during a long transcode cannot attach the wrong footage.
+    func prepareForPlayback(_ asset: MediaAsset, stillCurrent: () -> Bool = { true }) async -> MediaAsset? {
+        guard asset.needsConversion == true else { return asset }
+        guard let stamp = stamps[asset.id],
+              let url = await FFmpeg.makePlayable(URL(fileURLWithPath: asset.path)),
+              let (rt, info) = await Self.probe(url),
+              (rt.videoTrack != nil) == (asset.kind == .video),
+              stillCurrent(), deferred.contains(asset.id), stamps[asset.id] == stamp, FileStamp(asset.path) == stamp else { return nil }
+        var ready = asset
+        ready.playablePath = url.path
+        ready.needsConversion = nil
+        ready.duration = info.duration
+        ready.width = info.width
+        ready.height = info.height
+        ready.fps = info.fps
+        ready.hasAudio = rt.audioTrack != nil
+        adopt(rt, for: ready)
+        notifyVisual()
+        return ready
+    }
+
     /// Files a project just opened is still loading: not drawn as missing until they turn out to be.
     private(set) var opening = Set<UUID>()
 
@@ -241,41 +277,46 @@ final class MediaStore: ObservableObject {
         notifyVisual()
     }
 
-    func restore(_ assets: [MediaAsset]) async -> [UUID: String] {
-        var reconverted: [UUID: String] = [:]
+    /// Restore saved metadata without reconverting library items, including missing copies from older projects.
+    func restore(_ assets: [MediaAsset]) async -> Set<UUID> {
+        var staleCopies = Set<UUID>()
         expect(assets)
         var pending: [MediaAsset] = []
-        for a in assets where runtimes[a.id] == nil {
-            if a.kind == .image { loadStill(a) } else { pending.append(a) }
+        for a in assets {
+            if a.needsConversion == true {
+                if runtimes[a.id] != nil { forget(a.id) }
+                rememberOriginal(a)
+                opened(a.id)
+            } else if runtimes[a.id] == nil {
+                deferred.remove(a.id)
+                if a.kind == .image { loadStill(a) } else { pending.append(a) }
+            }
         }
-        guard !pending.isEmpty else { return reconverted }
+        guard !pending.isEmpty else { return staleCopies }
         // Probe media concurrently (bounded to 4 in flight) so large projects open much faster without thrashing disk.
         let concurrency = 4
-        await withTaskGroup(of: (MediaAsset, MediaRuntime?, String?).self) { group in
+        await withTaskGroup(of: (MediaAsset, MediaRuntime?, Bool).self) { group in
             var next = 0
             func enqueue(_ a: MediaAsset) {
                 group.addTask {
-                    var asset = a
-                    var converted: String?
-                    var stale = false
-                    if let playable = asset.playablePath, FileManager.default.fileExists(atPath: asset.path) {
-                        stale = FileManager.default.fileExists(atPath: playable) ? !(await FFmpeg.soundPlays(URL(fileURLWithPath: playable))) : true
+                    let hasOriginal = a.playablePath != nil && FileManager.default.fileExists(atPath: a.path)
+                    guard FileManager.default.fileExists(atPath: a.url.path),
+                          let (rt, _) = await Self.probe(a.url) else { return (a, nil, hasOriginal) }
+                    if hasOriginal, !(await FFmpeg.soundPlays(a.url)) {
+                        return (a, nil, true)
                     }
-                    if stale, let again = await FFmpeg.makePlayable(URL(fileURLWithPath: asset.path)) {
-                        asset.playablePath = again.path
-                        converted = again.path
-                    }
-                    guard FileManager.default.fileExists(atPath: asset.url.path),
-                          let (rt, _) = await Self.probe(asset.url) else { return (asset, nil, converted) }
-                    return (asset, rt, converted)
+                    return (a, rt, false)
                 }
             }
             while next < min(concurrency, pending.count) {
                 enqueue(pending[next])
                 next += 1
             }
-            for await (asset, rt, converted) in group {
-                if let converted { reconverted[asset.id] = converted }
+            for await (asset, rt, stale) in group {
+                if stale {
+                    rememberOriginal(asset)
+                    staleCopies.insert(asset.id)
+                }
                 if let rt { adopt(rt, for: asset) }
                 opened(asset.id)
                 if next < pending.count {
@@ -284,11 +325,11 @@ final class MediaStore: ObservableObject {
                 }
             }
         }
-        return reconverted
+        return staleCopies
     }
 
     func isOffline(_ asset: MediaAsset) -> Bool {
-        asset.kind == .image ? stills[asset.id] == nil : runtimes[asset.id] == nil
+        asset.kind == .image ? stills[asset.id] == nil : runtimes[asset.id] == nil && !deferred.contains(asset.id)
     }
 
     private var tagURLs: [UUID: URL] = [:]
@@ -341,7 +382,7 @@ final class MediaStore: ObservableObject {
             Transcripts.shared.forget(url)
             AnalysisWarmer.shared.forget(url)
         }
-        // A converted copy is made again from the new original (named for it, so it's a new copy).
+        // Re-index the replacement. The timeline will request a new copy if needed.
         guard let fresh = await importFile(original, replacing: asset) else { return nil }
         notifyVisual()
         return fresh
@@ -367,6 +408,8 @@ final class MediaStore: ObservableObject {
     func transcript(_ id: UUID) -> Transcript? { soundURL(id).flatMap { Transcripts.shared.transcript(for: $0) } }
 
     func forget(_ id: UUID) {
+        deferred.remove(id)
+        tagURLs[id] = nil
         for other in otherRecordings(id) { forget(other) }
         runtimes[id] = nil
         posters[id] = nil
@@ -381,6 +424,7 @@ final class MediaStore: ObservableObject {
     }
 
     private func adopt(_ rt: MediaRuntime, for asset: MediaAsset) {
+        deferred.remove(asset.id)
         runtimes[asset.id] = rt
         for n in rt.recordings.indices.dropFirst() { runtimes[MediaRuntime.soundID(asset.id, recording: n)] = MediaRuntime(rt, recording: n) }
         stamps[asset.id] = FileStamp(asset.path)
@@ -417,6 +461,7 @@ final class MediaStore: ObservableObject {
 
     struct ProbeInfo {
         var duration = 0.0, width = 0, height = 0, fps = 0.0
+        var hasAudio = false
     }
 
     nonisolated static func probe(_ url: URL) async -> (MediaRuntime, ProbeInfo)? {
@@ -862,6 +907,49 @@ enum WaveformReader {
 // MARK: - ffmpeg fallback
 
 enum FFmpeg {
+    /// The bundled ffmpeg has no ffprobe. With only an input it reads the stream headers,
+    /// prints them to stderr and exits with "no output file" without encoding anything.
+    static func metadata(_ url: URL) async -> MediaStore.ProbeInfo? {
+        guard let bin = binary else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            let process = Process(), pipe = Pipe()
+            process.executableURL = URL(fileURLWithPath: bin)
+            process.arguments = ["-nostdin", "-hide_banner", "-i", url.path]
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = pipe
+            do { try process.run() } catch { return nil }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return parseMetadata(String(decoding: data, as: UTF8.self))
+        }.value
+    }
+
+    static func parseMetadata(_ output: String) -> MediaStore.ProbeInfo? {
+        var info = MediaStore.ProbeInfo()
+        let durationPrefix = "  Duration: "
+        for line in output.components(separatedBy: .newlines) {
+            if line.hasPrefix(durationPrefix) {
+                let fields = line.dropFirst(durationPrefix.count).prefix(while: { $0 != "," }).split(separator: ":")
+                if fields.count == 3, let h = Double(fields[0]), let m = Double(fields[1]), let s = Double(fields[2]) {
+                    info.duration = h * 3600 + m * 60 + s
+                }
+            }
+            guard line.hasPrefix("  Stream #0:") else { continue }
+            if line.contains(": Audio: ") { info.hasAudio = true }
+            guard info.width == 0, line.contains(": Video: "), !line.contains("(attached pic)"),
+                  let size = line.range(of: #"\b[1-9]\d*x[1-9]\d*\b"#, options: .regularExpression) else { continue }
+            let pixels = line[size].split(separator: "x")
+            guard let w = Int(pixels[0]), let h = Int(pixels[1]) else { return nil }
+            info.width = w
+            info.height = h
+            if let rate = line.range(of: #"\d+(?:\.\d+)?(?= (?:fps|tbr)\b)"#, options: .regularExpression) {
+                info.fps = Double(line[rate]) ?? 0
+            }
+        }
+        guard info.duration.isFinite, info.duration > 0, info.hasAudio || info.width > 0 else { return nil }
+        return info
+    }
+
     /// Editroom's own (a small LGPL build in the app, Contents/MacOS/ffmpeg); one installed on the
     /// Mac only if that's missing.
     static var binary: String? {
@@ -889,8 +977,28 @@ enum FFmpeg {
         var hash: UInt64 = 0xcbf29ce484222325
         for byte in stamp.utf8 { hash = (hash ^ UInt64(byte)) &* 0x100000001b3 }
         let base = url.deletingPathExtension().lastPathComponent + "-" + String(hash, radix: 36)
-        let out = cacheDir.appendingPathComponent(base + ".mov")
+        let dir = cacheDir
+        let cached = dir.appendingPathComponent(base + ".mov")
+        // An autosave made while converting, or another project using the same original.
+        let fm = FileManager.default
+        if fm.fileExists(atPath: cached.path), await MediaStore.probe(cached) != nil,
+           await soundPlays(cached) { return cached }
 
+        // Never overwrite a copy that another project may be playing, or reuse a partial file.
+        let out = dir.appendingPathComponent(".\(UUID().uuidString).mov")
+        defer { try? fm.removeItem(at: out) }
+        guard await writePlayable(url, to: out, binary: bin) != nil else { return nil }
+        do {
+            if fm.fileExists(atPath: cached.path) {
+                _ = try fm.replaceItemAt(cached, withItemAt: out)
+            } else {
+                try fm.moveItem(at: out, to: cached)
+            }
+            return cached
+        } catch { return nil }
+    }
+
+    private static func writePlayable(_ url: URL, to out: URL, binary bin: String) async -> URL? {
         // 1. Stream copy into a QuickTime container (instant for H.264/HEVC/AAC inside MKV etc). Some sound copies in
         // but macOS can't play it (DTS, Vorbis): the picture is copied and the sound made AAC instead.
         // Every recording in it is kept; one that can't be converted leaves just the first, as a last try.
@@ -919,7 +1027,6 @@ enum FFmpeg {
                                "-c:a", "aac", "-b:a", "256k", out.path]),
                await MediaStore.probe(out) != nil { return out }
         }
-        try? FileManager.default.removeItem(at: out)
         return nil
     }
 

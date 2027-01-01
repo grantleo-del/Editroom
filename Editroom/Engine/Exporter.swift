@@ -116,6 +116,14 @@ final class Exporter: ObservableObject {
         let project = settings.output(whole)
         progress = 0
         reached = nil
+        // A deferred clip has no AVFoundation track yet. Exporting it would silently leave a gap.
+        let used = Set(project.clips.compactMap(\.assetID))
+        if settings.format != .fcpxml, let pending = project.assets.first(where: {
+            used.contains($0.id) && ($0.needsConversion == true || $0.playablePath != nil) && media.runtimes[$0.id] == nil
+        }) {
+            state = .failed("“\(pending.name)” is not ready. Check that it finished converting before exporting.")
+            return
+        }
         if settings.format == .fcpxml {
             state = .running
             do {
