@@ -341,7 +341,7 @@ private struct MediaThumb: View {
             }
             .contentShape(Rectangle())
             .onContinuousHover { phase in
-                guard asset.kind == .video, !offline, asset.needsConversion != true, asset.duration > 0 else { return }
+                guard asset.kind == .video, !offline, asset.duration > 0 else { return }
                 switch phase {
                 case .active(let p):
                     let x = min(max(0, p.x), g.size.width)

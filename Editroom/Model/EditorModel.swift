@@ -1668,7 +1668,7 @@ final class EditorModel: ObservableObject {
             conversionFailures.formIntersection(project.clips.compactMap(\.assetID))
         }
         guard let id = project.clips.lazy.compactMap(\.assetID).first(where: {
-            self.media.deferred.contains($0) && !self.conversionFailures.contains($0)
+            self.media.deferred.contains($0) && !self.media.opening.contains($0) && !self.conversionFailures.contains($0)
         }), let asset = project.asset(id), asset.needsConversion == true else { return }
         converting = id
         importCount += 1
@@ -1701,11 +1701,15 @@ final class EditorModel: ObservableObject {
 
     private func restoreMedia(_ assets: [MediaAsset]) async {
         let generation = projectsLoaded
-        let stale = await media.restore(assets)
+        let restored = await media.restore(assets)
         guard generation == projectsLoaded else { return }
-        for i in project.assets.indices where stale.contains(project.assets[i].id) {
-            project.assets[i].playablePath = nil
-            project.assets[i].needsConversion = true
+        for i in project.assets.indices {
+            let current = project.assets[i]
+            guard var asset = restored[current.id], asset.path == current.path else { continue }
+            asset.name = current.name
+            asset.bookmark = current.bookmark
+            asset.relativePath = current.relativePath
+            project.assets[i] = asset
         }
         objectWillChange.send()
         setNeedsRebuild()
@@ -1763,9 +1767,12 @@ final class EditorModel: ObservableObject {
             var returned = Set<UUID>()
             // Probe a few headers at once, publishing in Finder order. Bound the number of
             // simultaneous disk reads and ffmpeg processes even for a full camera drive.
-            let batchSize = 4
-            for start in stride(from: 0, to: files.count, by: batchSize) {
-                let batch = files[start...].prefix(batchSize)
+            // Internal files may require a full transcode. Keep those imports serial even in a mixed drop.
+            var remaining = files[...]
+            while !remaining.isEmpty {
+                let external = remaining.prefix(4).prefix { !MediaStore.isInternalSource(URL(fileURLWithPath: $0)) }
+                let batch = external.isEmpty ? remaining.prefix(1) : external
+                remaining = remaining.dropFirst(batch.count)
                 var jobs: [String: Task<MediaAsset?, Never>] = [:]
                 for path in batch where known[path] == nil {
                     jobs[path] = Task { await media.importFile(URL(fileURLWithPath: path)) }
